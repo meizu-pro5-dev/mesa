@@ -61,6 +61,7 @@ struct disk_cache {
    /* The path to the cache directory. */
    char *path;
    bool path_init_failed;
+   bool android_fallback_tried;
 
    /* Thread queue for compressing and writing cache entries to disk */
    struct util_queue cache_queue;
