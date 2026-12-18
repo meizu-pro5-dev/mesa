@@ -106,6 +106,7 @@ struct pan_compile_inputs {
    uint32_t gpu_variant;
    bool is_blend, is_blit;
    bool no_idvs;
+   bool no_fp16_accum;
    uint32_t view_mask;
 
    nir_variable_mode robust2_modes;

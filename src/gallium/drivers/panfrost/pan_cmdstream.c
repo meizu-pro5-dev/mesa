@@ -3344,7 +3344,9 @@ panfrost_update_active_prim(struct panfrost_context *ctx,
    ctx->active_prim = info->mode;
 
    if ((ctx->dirty & PAN_DIRTY_RASTERIZER) ||
-       (prev_prim != new_prim)) {
+       (prev_prim != new_prim) ||
+       (PAN_ARCH <= 5 && ctx->uncompiled[MESA_SHADER_FRAGMENT] &&
+        ctx->uncompiled[MESA_SHADER_FRAGMENT]->num_spec_preds > 0)) {
       panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
    }
 }

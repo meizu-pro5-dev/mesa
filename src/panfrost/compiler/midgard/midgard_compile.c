@@ -503,7 +503,7 @@ void midgard_lower_texture_nir(nir_shader *nir, unsigned gpu_id)
 
 
 static void
-optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend)
+optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_accum)
 {
    bool progress;
 
@@ -528,11 +528,27 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend)
       NIR_PASS(progress, nir, nir_opt_undef);
       NIR_PASS(progress, nir, nir_lower_undef_to_zero);
 
+      NIR_PASS(progress, nir, nir_opt_if,
+               nir_opt_if_optimize_phi_true_false);
+      NIR_PASS(progress, nir, nir_opt_loop);
       NIR_PASS(progress, nir, nir_opt_loop_unroll);
+      NIR_PASS(progress, nir, midgard_nir_opt_loop_unswitch);
+      NIR_PASS(progress, nir, nir_opt_licm);
 
       NIR_PASS(progress, nir, nir_opt_vectorize, midgard_vectorize_filter,
                NULL);
    } while (progress);
+
+   if (allow_fp16_accum) {
+      bool promoted = false;
+      NIR_PASS(promoted, nir, midgard_nir_opt_fp16_accum);
+      if (promoted) {
+         NIR_PASS(_, nir, nir_opt_dce);
+         progress = true;
+      }
+   }
+   NIR_PASS(progress, nir, midgard_nir_opt_tex_f16);
+   NIR_PASS(_, nir, nir_opt_dce);
 
    NIR_PASS(_, nir, nir_lower_alu_to_scalar, mdg_should_scalarize, NULL);
 
@@ -544,6 +560,7 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend)
       progress = false;
 
       NIR_PASS(progress, nir, nir_opt_dce);
+      NIR_PASS(progress, nir, nir_opt_cse);
       NIR_PASS(progress, nir, nir_opt_algebraic);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
@@ -3036,7 +3053,7 @@ midgard_compile_shader_nir(nir_shader *nir,
    }
 
    /* Optimisation passes */
-   optimise_nir(nir, ctx->quirks, inputs->is_blend);
+   optimise_nir(nir, ctx->quirks, inputs->is_blend, !inputs->no_fp16_accum);
 
    bool skip_internal = nir->info.internal;
    skip_internal &= !(midgard_debug & MIDGARD_DBG_INTERNAL);

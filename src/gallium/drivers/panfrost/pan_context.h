@@ -341,10 +341,15 @@ struct panfrost_fs_key {
    /* From rasterize state, to lower point sprites */
    uint16_t sprite_coord_enable;
 
+   /* Uniform-keyed hot-path specialization (Midgard arch <= 5 only) */
+   uint16_t spec_valid_mask;
+   uint16_t spec_mask;
+
    /* User clip plane lowering */
    uint8_t clip_plane_enable;
 
    bool line_smooth;
+   bool no_fp16_accum;
 };
 
 struct panfrost_vs_key {
@@ -417,6 +422,24 @@ struct panfrost_uncompiled_shader {
 
    /* If gl_FragColor was lowered, we need to optimize the stores later */
    bool fragcolor_lowered;
+
+#define PAN_MAX_SPEC_PREDS 16
+#define PAN_SPEC_FLAG_SWAP  (1u << 0)
+#define PAN_SPEC_FLAG_A_I2F (1u << 1)
+
+   /* Uniform comparison predicates extracted for Midgard hot-path spec */
+   uint8_t num_spec_preds;
+   struct pan_spec_pred {
+      uint16_t op;      /* nir_op enum value (>255 in Mesa 26.1!) */
+      uint8_t ubo_a;
+      uint8_t ubo_b;
+      uint8_t flags;    /* PAN_SPEC_FLAG_* */
+      uint8_t is_b_ubo;
+      uint8_t is_int;
+      uint8_t _pad;
+      uint32_t off_a;
+      uint32_t off_b_or_imm;
+   } spec_preds[PAN_MAX_SPEC_PREDS];
 };
 
 /* The binary artefacts of compiling a shader. This differs from
