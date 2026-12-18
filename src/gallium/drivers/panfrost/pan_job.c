@@ -41,6 +41,12 @@ panfrost_any_batch_other_than(struct panfrost_context *ctx, unsigned index)
 
 /* Adds the BO backing surface to a batch if the surface is non-null */
 
+static void panfrost_batch_add_bo_old(struct panfrost_batch *batch,
+                                      struct panfrost_bo *bo, uint32_t flags);
+static void panfrost_batch_update_access(struct panfrost_batch *batch,
+                                         struct panfrost_resource *rsrc,
+                                         bool writes);
+
 static void
 panfrost_batch_add_surface(struct panfrost_batch *batch,
                            struct pipe_surface *surf)
@@ -48,7 +54,22 @@ panfrost_batch_add_surface(struct panfrost_batch *batch,
    if (surf->texture) {
       struct panfrost_resource *rsrc = pan_resource(surf->texture);
       pan_legalize_format(batch->ctx, rsrc, surf->format, true, false);
-      panfrost_batch_write_rsrc(batch, rsrc, MESA_SHADER_FRAGMENT);
+      pan_resource_update_access(batch->ctx, rsrc, true);
+
+      /* If this surface has a lazily-deferred BO, wait until
+       * panfrost_batch_submit() so discarded or on-chip-resolved
+       * attachments never allocate DRAM.
+       */
+      if (rsrc->bo) {
+         uint32_t access = PAN_BO_ACCESS_WRITE | PAN_BO_ACCESS_FRAGMENT;
+         panfrost_batch_add_bo_old(batch, rsrc->bo, access);
+         if (rsrc->separate_stencil && rsrc->separate_stencil->bo)
+            panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
+         if (rsrc->shadow_image && rsrc->shadow_image->bo)
+            panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
+      }
+
+      panfrost_batch_update_access(batch, rsrc, true);
    }
 }
 
@@ -294,6 +315,9 @@ static bool
 panfrost_batch_uses_resource(struct panfrost_batch *batch,
                              struct panfrost_resource *rsrc)
 {
+   if (!rsrc->bo)
+      return false;
+
    /* A resource is used iff its current BO is used */
    uint32_t handle = panfrost_bo_handle(rsrc->bo);
    unsigned size = util_dynarray_num_elements(&batch->bos, pan_bo_access);
@@ -361,12 +385,17 @@ panfrost_batch_read_rsrc(struct panfrost_batch *batch,
 
    pan_resource_update_access(batch->ctx, rsrc, false);
 
+   panfrost_resource_ensure_bo(rsrc);
    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
 
-   if (rsrc->separate_stencil)
+   if (rsrc->separate_stencil) {
+      panfrost_resource_ensure_bo(rsrc->separate_stencil);
       panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
-   if (rsrc->shadow_image)
+   }
+   if (rsrc->shadow_image) {
+      panfrost_resource_ensure_bo(rsrc->shadow_image);
       panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
+   }
 
    panfrost_batch_update_access(batch, rsrc, false);
 }
@@ -380,12 +409,17 @@ panfrost_batch_write_rsrc(struct panfrost_batch *batch,
 
    pan_resource_update_access(batch->ctx, rsrc, true);
 
+   panfrost_resource_ensure_bo(rsrc);
    panfrost_batch_add_bo_old(batch, rsrc->bo, access);
 
-   if (rsrc->separate_stencil)
+   if (rsrc->separate_stencil) {
+      panfrost_resource_ensure_bo(rsrc->separate_stencil);
       panfrost_batch_add_bo_old(batch, rsrc->separate_stencil->bo, access);
-   if (rsrc->shadow_image)
+   }
+   if (rsrc->shadow_image) {
+      panfrost_resource_ensure_bo(rsrc->shadow_image);
       panfrost_batch_add_bo_old(batch, rsrc->shadow_image->bo, access);
+   }
 
    panfrost_batch_update_access(batch, rsrc, true);
 }
@@ -494,7 +528,11 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
       if (!surf->texture)
          continue;
 
-      struct panfrost_resource *prsrc = pan_resource(surf->texture);
+      struct pipe_resource *rt_tex =
+         (i == 0 && batch->resolve_rt0_to_dst && batch->key.resolve)
+            ? batch->key.resolve
+            : surf->texture;
+      struct panfrost_resource *prsrc = pan_resource(rt_tex);
       unsigned mask = PIPE_CLEAR_COLOR0 << i;
 
       if (batch->clear & mask) {
@@ -527,15 +565,17 @@ panfrost_batch_to_fb_info(const struct panfrost_batch *batch,
       rts[i].last_level = rts[i].first_level = surf->level;
       rts[i].first_layer = surf->first_layer;
       rts[i].last_layer = surf->last_layer;
-      panfrost_set_image_view_planes(&rts[i], surf->texture);
+      panfrost_set_image_view_planes(&rts[i], rt_tex);
       rts[i].nr_samples =
          surf->nr_samples ?: MAX2(surf->texture->nr_samples, 1);
       memcpy(rts[i].swizzle, id_swz, sizeof(rts[i].swizzle));
       fb->rts[i].crc_valid = &prsrc->valid.crc;
       fb->rts[i].view = &rts[i];
 
-      /* Preload if the RT is read or updated */
-      if (!(batch->clear & mask) &&
+      /* Preload if the RT is read or updated (never when resolving RT0
+       * directly into single-sample key.resolve on-chip). */
+      if (!(i == 0 && batch->resolve_rt0_to_dst) &&
+          !(batch->clear & mask) &&
           ((batch->read & mask) ||
            ((batch->draws & mask) &&
             BITSET_TEST(prsrc->valid.data, fb->rts[i].view->first_level))))
@@ -715,6 +755,44 @@ panfrost_batch_submit(struct panfrost_context *ctx,
    struct pan_image_view rts[8], zs, s;
 
    panfrost_batch_to_fb_info(batch, &fb, rts, &zs, &s, false);
+
+   if (has_frag) {
+      uint32_t fb_access = PAN_BO_ACCESS_WRITE | PAN_BO_ACCESS_FRAGMENT;
+
+      for (unsigned i = 0; i < fb.rt_count; i++) {
+         if (!fb.rts[i].view || (fb.rts[i].discard && !fb.rts[i].preload))
+            continue;
+         struct pipe_resource *rt_tex =
+            (i == 0 && batch->resolve_rt0_to_dst && batch->key.resolve)
+               ? batch->key.resolve
+               : batch->key.cbufs[i].texture;
+         struct panfrost_resource *rt_rsrc = pan_resource(rt_tex);
+         if (!panfrost_resource_ensure_bo(rt_rsrc))
+            goto out;
+         panfrost_batch_add_bo_old(batch, rt_rsrc->bo, fb_access);
+      }
+
+      if (batch->key.zsbuf.texture) {
+         struct panfrost_resource *z_rsrc = pan_resource(batch->key.zsbuf.texture);
+         bool need_z =
+            (fb.zs.view.zs && (!fb.zs.discard.z || fb.zs.preload.z)) ||
+            (!z_rsrc->separate_stencil && fb.zs.view.s &&
+             (!fb.zs.discard.s || fb.zs.preload.s));
+         if (need_z) {
+            if (!panfrost_resource_ensure_bo(z_rsrc))
+               goto out;
+            panfrost_batch_add_bo_old(batch, z_rsrc->bo, fb_access);
+         }
+         if (z_rsrc->separate_stencil && fb.zs.view.s &&
+             (!fb.zs.discard.s || fb.zs.preload.s)) {
+            if (!panfrost_resource_ensure_bo(z_rsrc->separate_stencil))
+               goto out;
+            panfrost_batch_add_bo_old(batch, z_rsrc->separate_stencil->bo,
+                                      fb_access);
+         }
+      }
+   }
+
    panfrost_emit_tile_map(batch, &fb);
 
    ret = screen->vtbl.submit_batch(batch, &fb);
@@ -736,6 +814,11 @@ panfrost_batch_submit(struct panfrost_context *ctx,
 
       panfrost_resource_set_damage_region(
          ctx->base.screen, batch->key.cbufs[i].texture, 0, NULL);
+   }
+
+   if (batch->resolve_rt0_to_dst && batch->key.resolve) {
+      panfrost_resource_set_damage_region(
+         ctx->base.screen, batch->key.resolve, 0, NULL);
    }
 
 out:
@@ -776,6 +859,121 @@ panfrost_flush_writer(struct panfrost_context *ctx,
       perf_debug(ctx, "Flushing writer due to: %s", reason);
       panfrost_batch_submit(ctx, entry->data);
    }
+}
+
+/* Fold a full-surface window-system MSAA resolve blit directly into the
+ * pending scene batch via hardware on-chip MALI_MSAA_AVERAGE writeback.
+ * Avoids allocating and writing/reading the 4x MSAA color buffer in DRAM.
+ */
+bool
+panfrost_batch_try_msaa_resolve(struct panfrost_context *ctx,
+                                const struct pipe_blit_info *info)
+{
+   struct panfrost_device *dev = pan_device(ctx->base.screen);
+   if (dev->arch < 5)
+      return false;
+
+   struct pipe_resource *src_res = info->src.resource;
+   struct pipe_resource *dst_res = info->dst.resource;
+   if (!src_res || !dst_res || src_res == dst_res)
+      return false;
+   if (src_res->nr_samples <= 1 || dst_res->nr_samples > 1)
+      return false;
+   if (info->src.level != 0 || info->dst.level != 0)
+      return false;
+   if (src_res->width0 != dst_res->width0 ||
+       src_res->height0 != dst_res->height0)
+      return false;
+   if (info->src.box.x != 0 || info->src.box.y != 0 || info->src.box.z != 0 ||
+       info->src.box.width != (int)src_res->width0 ||
+       info->src.box.height != (int)src_res->height0 ||
+       info->src.box.depth != 1)
+      return false;
+   if (info->dst.box.x != 0 || info->dst.box.y != 0 || info->dst.box.z != 0 ||
+       info->dst.box.width != (int)dst_res->width0 ||
+       info->dst.box.height != (int)dst_res->height0 ||
+       info->dst.box.depth != 1)
+      return false;
+   if (info->mask != PIPE_MASK_RGBA || info->scissor_enable ||
+       info->alpha_blend || info->render_condition_enable)
+      return false;
+   if (info->src.format != info->dst.format ||
+       dst_res->format != info->dst.format)
+      return false;
+
+   struct panfrost_resource *src = pan_resource(src_res);
+   struct panfrost_resource *dst = pan_resource(dst_res);
+
+   struct hash_entry *entry = _mesa_hash_table_search(ctx->writers, src);
+   if (!entry)
+      return false;
+
+   struct panfrost_batch *batch = entry->data;
+   if (batch->key.nr_cbufs != 1 || batch->key.cbufs[0].texture != src_res)
+      return false;
+   if (batch->key.cbufs[0].level != 0 ||
+       batch->key.cbufs[0].first_layer != 0 ||
+       batch->key.cbufs[0].last_layer != 0 ||
+       batch->key.cbufs[0].format != info->dst.format)
+      return false;
+   if (batch->key.resolve != dst_res)
+      return false;
+   if (batch->compute_count > 0 || !panfrost_has_fragment_job(batch))
+      return false;
+   if (!(batch->resolve & PIPE_CLEAR_COLOR0))
+      return false;
+   if (batch->read & PIPE_CLEAR_COLOR0)
+      return false;
+   if (!(batch->clear & PIPE_CLEAR_COLOR0) &&
+       (batch->draws & PIPE_CLEAR_COLOR0) &&
+       BITSET_TEST(src->valid.data, 0))
+      return false;
+   if (src->damage.tile_map.enable || dst->damage.tile_map.enable)
+      return false;
+   if (src->damage.extent.minx != 0 || src->damage.extent.miny != 0 ||
+       src->damage.extent.maxx < src_res->width0 ||
+       src->damage.extent.maxy < src_res->height0)
+      return false;
+   if (dst->damage.extent.minx != 0 || dst->damage.extent.miny != 0 ||
+       dst->damage.extent.maxx < dst_res->width0 ||
+       dst->damage.extent.maxy < dst_res->height0)
+      return false;
+   if (_mesa_hash_table_search(ctx->writers, dst))
+      return false;
+   if (dst->image.props.nr_samples != 1)
+      return false;
+   if (panfrost_batch_uses_resource(batch, dst))
+      return false;
+   if (src->bo) {
+      uint32_t handle = panfrost_bo_handle(src->bo);
+      unsigned size = util_dynarray_num_elements(&batch->bos, pan_bo_access);
+      if (handle < size &&
+          (*util_dynarray_element(&batch->bos, pan_bo_access, handle) &
+           PAN_BO_ACCESS_READ))
+         return false;
+   }
+
+   unsigned batch_idx = panfrost_batch_idx(batch);
+   unsigned i;
+   foreach_batch(ctx, i) {
+      if (i == batch_idx)
+         continue;
+      if (panfrost_batch_uses_resource(&ctx->batches.slots[i], dst))
+         return false;
+   }
+
+   enum pipe_format dst_view_format = util_format_linear(info->dst.format);
+   pan_legalize_format(ctx, dst, dst_view_format, true, false);
+
+   /* Re-validate batch survived any legalization flush. */
+   entry = _mesa_hash_table_search(ctx->writers, src);
+   if (!entry || entry->data != batch)
+      return false;
+
+   batch->resolve_rt0_to_dst = true;
+   panfrost_batch_submit(ctx, batch);
+   BITSET_CLEAR(src->valid.data, 0);
+   return true;
 }
 
 void

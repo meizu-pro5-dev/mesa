@@ -507,7 +507,7 @@ pan_emit_zs_crc_ext(const struct pan_fb_info *fb, unsigned layer_idx,
                                  : MALI_MSAA_SINGLE;
    }
 
-   if (fb->zs.view.zs) {
+   if (fb->zs.view.zs && !fb->zs.discard.z) {
       const struct pan_image_plane_ref pref =
          pan_image_view_get_zs_plane(fb->zs.view.zs);
       const struct pan_mod_handler *mod_handler = pref.image->mod_handler;
@@ -523,7 +523,7 @@ pan_emit_zs_crc_ext(const struct pan_fb_info *fb, unsigned layer_idx,
       pan_merge(&desc, &zs_part, ZS_CRC_EXTENSION);
    }
 
-   if (fb->zs.view.s) {
+   if (fb->zs.view.s && !fb->zs.discard.s) {
       const struct pan_image_plane_ref pref =
          pan_image_view_get_s_plane(fb->zs.view.s);
       const struct pan_mod_handler *mod_handler = pref.image->mod_handler;

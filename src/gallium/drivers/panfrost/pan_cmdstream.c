@@ -1683,7 +1683,6 @@ panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
    struct panfrost_context *ctx = pan_context(pctx);
    struct panfrost_resource *prsrc = (struct panfrost_resource *)texture;
    enum pipe_format format = so->base.format;
-   assert(prsrc->bo);
 
    bool is_shadow = false;
    /* Format to access the stencil/depth portion of a Z32_S8 texture */
@@ -1700,6 +1699,8 @@ panfrost_create_sampler_view_bo(struct panfrost_sampler_view *so,
       format = texture->format;
       is_shadow = true;
    }
+   panfrost_resource_ensure_bo(prsrc);
+   assert(prsrc->bo);
 
    so->texture_bo = prsrc->plane.base;
    so->texture_size = prsrc->plane.layout.data_size_B;
@@ -2981,10 +2982,26 @@ emit_fragment_job(struct panfrost_batch *batch, const struct pan_fb_info *pfb)
 
    struct pipe_framebuffer_state *fb = &batch->key;
 
-   for (unsigned i = 0; i < fb->nr_cbufs; ++i)
-      panfrost_initialize_surface(batch, &fb->cbufs[i]);
+   for (unsigned i = 0; i < fb->nr_cbufs; ++i) {
+      if (i == 0 && batch->resolve_rt0_to_dst && fb->resolve) {
+         struct panfrost_resource *dst_rsrc = pan_resource(fb->resolve);
+         BITSET_SET(dst_rsrc->valid.data, 0);
+      } else if (!pfb->rts[i].discard) {
+         panfrost_initialize_surface(batch, &fb->cbufs[i]);
+      }
+   }
 
-   panfrost_initialize_surface(batch, &fb->zsbuf);
+   if (fb->zsbuf.texture) {
+      struct panfrost_resource *z_rsrc = pan_resource(fb->zsbuf.texture);
+      if (!pfb->zs.discard.z ||
+          (!z_rsrc->separate_stencil && !pfb->zs.discard.s)) {
+         BITSET_SET(z_rsrc->valid.data, fb->zsbuf.level);
+         if (z_rsrc->shadow_image)
+            BITSET_SET(z_rsrc->shadow_image->valid.data, fb->zsbuf.level);
+      }
+      if (z_rsrc->separate_stencil && !pfb->zs.discard.s)
+         BITSET_SET(z_rsrc->separate_stencil->valid.data, fb->zsbuf.level);
+   }
 
    /* The passed tile coords can be out of range in some cases, so we need
     * to clamp them to the framebuffer size to avoid a TILE_RANGE_FAULT.
@@ -3347,7 +3364,13 @@ panfrost_update_active_prim(struct panfrost_context *ctx,
        (prev_prim != new_prim) ||
        (PAN_ARCH <= 5 && ctx->uncompiled[MESA_SHADER_FRAGMENT] &&
         ctx->uncompiled[MESA_SHADER_FRAGMENT]->num_spec_preds > 0)) {
+      struct panfrost_compiled_shader *prev_fs =
+         ctx->prog[MESA_SHADER_FRAGMENT];
       panfrost_update_shader_variant(ctx, MESA_SHADER_FRAGMENT);
+      if (ctx->prog[MESA_SHADER_FRAGMENT] != prev_fs) {
+         ctx->dirty_shader[MESA_SHADER_FRAGMENT] |= PAN_DIRTY_STAGE_SHADER;
+         ctx->dirty |= PAN_DIRTY_TLS_SIZE;
+      }
    }
 }
 

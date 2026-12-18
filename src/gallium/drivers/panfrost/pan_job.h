@@ -168,6 +168,9 @@ struct panfrost_batch {
    /* The batch contains a time query. */
    bool has_time_query;
 
+   /* Resolve RT0 directly into key.resolve via hardware MALI_MSAA_AVERAGE. */
+   bool resolve_rt0_to_dst;
+
    /* Job frontend specific fields. */
    union {
       struct panfrost_jm_batch jm;
@@ -218,6 +221,9 @@ void panfrost_flush_batches_accessing_rsrc(struct panfrost_context *ctx,
 
 void panfrost_flush_writer(struct panfrost_context *ctx,
                            struct panfrost_resource *rsrc, const char *reason);
+
+bool panfrost_batch_try_msaa_resolve(struct panfrost_context *ctx,
+                                     const struct pipe_blit_info *info);
 
 void panfrost_batch_adjust_stack_size(struct panfrost_batch *batch);
 

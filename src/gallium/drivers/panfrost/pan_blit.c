@@ -86,6 +86,9 @@ panfrost_blit(struct pipe_context *pipe, const struct pipe_blit_info *info)
    if (!util_blitter_is_blit_supported(ctx->blitter, info))
       UNREACHABLE("Unsupported blit\n");
 
+   if (panfrost_batch_try_msaa_resolve(ctx, info))
+      return;
+
    /* Legalize here because it could trigger a recursive blit otherwise */
    struct panfrost_resource *src = pan_resource(info->src.resource);
    enum pipe_format src_view_format = util_format_linear(info->src.format);

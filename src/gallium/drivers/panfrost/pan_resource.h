@@ -145,6 +145,8 @@ void panfrost_resource_screen_destroy(struct pipe_screen *screen);
 
 void panfrost_resource_context_init(struct pipe_context *pctx);
 
+bool panfrost_resource_ensure_bo(struct panfrost_resource *rsrc);
+
 /* Blitting */
 
 enum panfrost_blitter_op /* bitmask */

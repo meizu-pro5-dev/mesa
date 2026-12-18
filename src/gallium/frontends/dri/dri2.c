@@ -348,9 +348,12 @@ dri2_allocate_textures(struct dri_context *ctx,
                 * to the gallium frontend.
                 *
                 */
-               dri_pipe_blit(ctx->st->pipe,
-                             drawable->msaa_textures[statt],
-                             drawable->textures[statt]);
+               if (statt == ST_ATTACHMENT_FRONT_LEFT ||
+                   ctx->is_shared_buffer_bound) {
+                  dri_pipe_blit(ctx->st->pipe,
+                                drawable->msaa_textures[statt],
+                                drawable->textures[statt]);
+               }
             }
          }
          else {

@@ -15,6 +15,8 @@
 #include "frontend/winsys_handle.h"
 #include "util/format/u_format.h"
 #include "util/u_debug_image.h"
+#include "util/simple_mtx.h"
+#include "util/u_atomic.h"
 #include "util/u_drm.h"
 #include "util/u_gen_mipmap.h"
 #include "util/u_memory.h"
@@ -436,8 +438,8 @@ panfrost_set_resource_label(UNUSED struct pipe_screen *pscreen,
    struct panfrost_resource *rsrc = pan_resource(presource);
    const char *new_label;
 
-   /* We don't manage labels for resources with imported BOs */
-   if (!rsrc->owns_label)
+   /* We don't manage labels for resources with imported/unallocated BOs */
+   if (!rsrc->owns_label || !rsrc->bo)
       return;
 
    new_label = panfrost_resource_new_label(rsrc,
@@ -471,8 +473,12 @@ panfrost_resource_get_handle(struct pipe_screen *pscreen,
    if (handle->type == WINSYS_HANDLE_TYPE_KMS && dev->ro) {
       return renderonly_get_handle(scanout, handle);
    } else if (handle->type == WINSYS_HANDLE_TYPE_KMS) {
+      if (!panfrost_resource_ensure_bo(rsrc))
+         return false;
       handle->handle = panfrost_bo_handle(rsrc->bo);
    } else if (handle->type == WINSYS_HANDLE_TYPE_FD) {
+      if (!panfrost_resource_ensure_bo(rsrc))
+         return false;
       int fd = panfrost_bo_export(rsrc->bo);
 
       if (fd < 0)
@@ -1137,32 +1143,45 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
 
       so->plane.base = so->bo->ptr.gpu;
    } else {
-      /* We create a BO immediately but don't bother mapping, since we don't
-       * care to map e.g. FBOs which the CPU probably won't touch */
-      uint32_t flags = PAN_BO_DELAY_MMAP;
-
-      /* If the resource is never exported, we can make the BO private. */
-      if (template->bind & PIPE_BIND_SHARED)
-         flags |= PAN_BO_SHAREABLE;
-
-      char *res_label =
-         panfrost_resource_new_label(so, so->image.props.modifier , NULL);
-
-      so->bo =
-         panfrost_bo_create(dev, so->plane.layout.data_size_B, flags, res_label);
-
-      if (!so->bo) {
-         panfrost_resource_destroy(screen, &so->base);
-         return NULL;
-      }
-
-      so->plane.base = so->bo->ptr.gpu;
+      /* Defer backing BO allocation for private non-shared MSAA and
+       * depth/stencil render attachments. On tile-based Mali GPUs these
+       * are frequently discarded on-chip, resolved on-chip via
+       * MALI_MSAA_AVERAGE, or destroyed on resize before any draw.
+       */
+      bool lazy_bo =
+         template->target != PIPE_BUFFER &&
+         !(template->bind & (PAN_BIND_SHARED_MASK | PIPE_BIND_SHARED)) &&
+         (template->nr_samples > 1 ||
+          (template->bind & PIPE_BIND_DEPTH_STENCIL));
 
       so->constant_stencil = true;
-      so->owns_label = true;
+
+      if (!lazy_bo) {
+         /* We create a BO immediately but don't bother mapping, since we don't
+          * care to map e.g. FBOs which the CPU probably won't touch */
+         uint32_t flags = PAN_BO_DELAY_MMAP;
+
+         /* If the resource is never exported, we can make the BO private. */
+         if (template->bind & PIPE_BIND_SHARED)
+            flags |= PAN_BO_SHAREABLE;
+
+         char *res_label =
+            panfrost_resource_new_label(so, so->image.props.modifier, NULL);
+
+         so->bo =
+            panfrost_bo_create(dev, so->plane.layout.data_size_B, flags, res_label);
+
+         if (!so->bo) {
+            panfrost_resource_destroy(screen, &so->base);
+            return NULL;
+         }
+
+         so->plane.base = so->bo->ptr.gpu;
+         so->owns_label = true;
+      }
    }
 
-   if (drm_is_afbc(so->modifier)) {
+   if (so->bo && drm_is_afbc(so->modifier)) {
       if (panfrost_resource_init_afbc_headers(so)) {
          panfrost_resource_destroy(screen, &so->base);
          return NULL;
@@ -1175,6 +1194,55 @@ panfrost_resource_create_with_modifier(struct pipe_screen *screen,
       so->index_cache = CALLOC_STRUCT(pan_minmax_cache);
 
    return (struct pipe_resource *)so;
+}
+
+static simple_mtx_t pan_lazy_bo_lock = SIMPLE_MTX_INITIALIZER;
+
+bool
+panfrost_resource_ensure_bo(struct panfrost_resource *rsrc)
+{
+   if (likely(p_atomic_read(&rsrc->bo)))
+      return true;
+
+   simple_mtx_lock(&pan_lazy_bo_lock);
+   if (rsrc->bo) {
+      simple_mtx_unlock(&pan_lazy_bo_lock);
+      return true;
+   }
+
+   struct panfrost_device *dev = pan_device(rsrc->base.screen);
+   uint32_t flags = PAN_BO_DELAY_MMAP;
+   if (rsrc->base.bind & PIPE_BIND_SHARED)
+      flags |= PAN_BO_SHAREABLE;
+
+   char *res_label =
+      panfrost_resource_new_label(rsrc, rsrc->image.props.modifier, NULL);
+   struct panfrost_bo *bo =
+      panfrost_bo_create(dev, rsrc->plane.layout.data_size_B, flags, res_label);
+   if (!bo) {
+      free(res_label);
+      simple_mtx_unlock(&pan_lazy_bo_lock);
+      return false;
+   }
+
+   rsrc->plane.base = bo->ptr.gpu;
+   rsrc->owns_label = true;
+   if (drm_is_afbc(rsrc->modifier)) {
+      rsrc->bo = bo;
+      if (panfrost_resource_init_afbc_headers(rsrc)) {
+         rsrc->bo = NULL;
+         rsrc->plane.base = 0;
+         rsrc->owns_label = false;
+         char *lbl = (char *)panfrost_bo_replace_label(bo, "Failed lazy AFBC BO", false);
+         free(lbl);
+         panfrost_bo_unreference(bo);
+         simple_mtx_unlock(&pan_lazy_bo_lock);
+         return false;
+      }
+   }
+   p_atomic_set(&rsrc->bo, bo);
+   simple_mtx_unlock(&pan_lazy_bo_lock);
+   return true;
 }
 
 /* Default is to create a resource as don't care */
@@ -1532,7 +1600,7 @@ panfrost_can_discard(struct pipe_resource *resource, const struct pipe_box *box,
            !(usage & PIPE_MAP_UNSYNCHRONIZED) &&
            !(resource->flags & PIPE_RESOURCE_FLAG_MAP_PERSISTENT) &&
            panfrost_box_covers_resource(resource, box) &&
-           !(rsrc->bo->flags & PAN_BO_SHARED));
+           (!rsrc->bo || !(rsrc->bo->flags & PAN_BO_SHARED)));
 }
 
 static void *
@@ -1549,6 +1617,8 @@ panfrost_ptr_map(struct pipe_context *pctx, struct pipe_resource *resource,
    struct panfrost_resource *rsrc = pan_resource(resource);
    enum pipe_format format = rsrc->image.props.format;
    int bytes_per_block = util_format_get_blocksize(format);
+   if (!panfrost_resource_ensure_bo(rsrc))
+      return NULL;
    struct panfrost_bo *bo = rsrc->bo;
 
    /* Can't map tiled/compressed directly */
@@ -1862,15 +1932,18 @@ pan_resource_modifier_convert(struct panfrost_context *ctx,
                               modifier, tmp_rsrc->base.format, 0);
       rsrc->shadow_image = tmp_rsrc;
    } else {
-      if (rsrc->owns_label) {
-         char *old_label = (char *)panfrost_bo_replace_label(rsrc->bo, "Disposed old modifier BO", false);
-         free(old_label);
+      if (rsrc->bo) {
+         if (rsrc->owns_label) {
+            char *old_label = (char *)panfrost_bo_replace_label(rsrc->bo, "Disposed old modifier BO", false);
+            free(old_label);
+         }
+         panfrost_bo_unreference(rsrc->bo);
       }
-      panfrost_bo_unreference(rsrc->bo);
 
       rsrc->bo = tmp_rsrc->bo;
-      rsrc->plane.base = rsrc->bo->ptr.gpu;
-      panfrost_bo_reference(rsrc->bo);
+      rsrc->plane.base = rsrc->bo ? rsrc->bo->ptr.gpu : 0;
+      if (rsrc->bo)
+         panfrost_bo_reference(rsrc->bo);
 
       rsrc->owns_label = tmp_rsrc->owns_label;
       tmp_rsrc->owns_label = false;
@@ -2230,7 +2303,7 @@ pan_resource_afbcp_update(struct panfrost_context *ctx,
 {
    struct panfrost_screen *screen = pan_screen(ctx->base.screen);
 
-   if (prsrc->afbcp->skip_access_updates)
+   if (prsrc->afbcp->skip_access_updates || !prsrc->bo)
       return;
 
    if (write) {
@@ -2432,14 +2505,32 @@ panfrost_invalidate_resource(struct pipe_context *pctx,
    rsrc->constant_stencil = true;
 
    /* Handle the glInvalidateFramebuffer case */
-   if (batch->key.zsbuf.texture == prsrc)
+   bool matched = false;
+   if (batch->key.zsbuf.texture == prsrc) {
       batch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
+      matched = true;
+   }
 
    for (unsigned i = 0; i < batch->key.nr_cbufs; ++i) {
       struct pipe_surface *surf = &batch->key.cbufs[i];
 
-      if (surf->texture == prsrc)
+      if (surf->texture == prsrc) {
          batch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
+         matched = true;
+      }
+   }
+
+   if (!matched) {
+      struct hash_entry *entry = _mesa_hash_table_search(ctx->writers, rsrc);
+      if (entry) {
+         struct panfrost_batch *wbatch = entry->data;
+         if (wbatch->key.zsbuf.texture == prsrc)
+            wbatch->resolve &= ~PIPE_CLEAR_DEPTHSTENCIL;
+         for (unsigned i = 0; i < wbatch->key.nr_cbufs; ++i) {
+            if (wbatch->key.cbufs[i].texture == prsrc)
+               wbatch->resolve &= ~(PIPE_CLEAR_COLOR0 << i);
+         }
+      }
    }
 }
 
@@ -2492,6 +2583,8 @@ panfrost_generate_mipmap(struct pipe_context *pctx, struct pipe_resource *prsrc,
     * explicit so we don't try to wallpaper them back and end up with
     * u_blitter recursion */
 
+   if (!panfrost_resource_ensure_bo(rsrc))
+      return false;
    assert(rsrc->bo);
    for (unsigned l = base_level + 1; l <= last_level; ++l)
       BITSET_CLEAR(rsrc->valid.data, l);

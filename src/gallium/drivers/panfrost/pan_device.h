@@ -53,7 +53,7 @@ extern "C" {
  * rounded to */
 
 #define MIN_BO_CACHE_BUCKET (12) /* 2^12 = 4KB */
-#define MAX_BO_CACHE_BUCKET (22) /* 2^22 = 4MB */
+#define MAX_BO_CACHE_BUCKET (26) /* 2^26 = 64MB */
 
 /* Fencepost problem, hence the off-by-one */
 #define NR_BO_CACHE_BUCKETS (MAX_BO_CACHE_BUCKET - MIN_BO_CACHE_BUCKET + 1)

@@ -424,6 +424,18 @@ notify_before_flush_cb(void* _args)
     */
    _mesa_glthread_finish(st->ctx);
 
+   /* Invalidate ancillary depth/stencil BEFORE the MSAA color resolve blit
+    * flushes the scene batch, so tile-based GPUs can discard depth/stencil
+    * on-chip without allocating or writing it to DRAM.
+    */
+   if (pipe->invalidate_resource &&
+       (args->flags & __DRI2_FLUSH_INVALIDATE_ANCILLARY)) {
+      if (args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL])
+         pipe->invalidate_resource(pipe, args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
+      if (args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL])
+         pipe->invalidate_resource(pipe, args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL]);
+   }
+
    if (args->drawable->stvis.samples > 1 &&
        (args->reason == __DRI2_THROTTLE_SWAPBUFFER ||
         args->reason == __DRI2_NOTHROTTLE_SWAPBUFFER ||
@@ -444,14 +456,6 @@ notify_before_flush_cb(void* _args)
    }
 
    dri_postprocessing(args->ctx, args->drawable, ST_ATTACHMENT_BACK_LEFT);
-
-   if (pipe->invalidate_resource &&
-       (args->flags & __DRI2_FLUSH_INVALIDATE_ANCILLARY)) {
-      if (args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL])
-         pipe->invalidate_resource(pipe, args->drawable->textures[ST_ATTACHMENT_DEPTH_STENCIL]);
-      if (args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL])
-         pipe->invalidate_resource(pipe, args->drawable->msaa_textures[ST_ATTACHMENT_DEPTH_STENCIL]);
-   }
 
    if (args->ctx->hud) {
       hud_run(args->ctx->hud, args->ctx->st->cso_context,
