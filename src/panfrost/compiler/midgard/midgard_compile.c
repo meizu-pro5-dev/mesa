@@ -380,9 +380,55 @@ midgard_preprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 }
 
+static bool
+midgard_lower_fp16_derivatives_instr(nir_builder *b,
+                                     nir_intrinsic_instr *intr,
+                                     UNUSED void *data)
+{
+   switch (intr->intrinsic) {
+   case nir_intrinsic_ddx:
+   case nir_intrinsic_ddy:
+   case nir_intrinsic_ddx_fine:
+   case nir_intrinsic_ddy_fine:
+   case nir_intrinsic_ddx_coarse:
+   case nir_intrinsic_ddy_coarse:
+      break;
+   default:
+      return false;
+   }
+
+   if (intr->def.bit_size != 16)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *src32 = nir_f2f32(b, intr->src[0].ssa);
+
+   nir_intrinsic_instr *new_intr =
+      nir_intrinsic_instr_create(b->shader, intr->intrinsic);
+   new_intr->num_components = intr->def.num_components;
+   new_intr->src[0] = nir_src_for_ssa(src32);
+   nir_def_init(&new_intr->instr, &new_intr->def,
+                intr->def.num_components, 32);
+   nir_builder_instr_insert(b, &new_intr->instr);
+
+   nir_def *res16 = nir_f2f16(b, &new_intr->def);
+   nir_def_replace(&intr->def, res16);
+   return true;
+}
+
+static bool
+midgard_nir_lower_fp16_derivatives(nir_shader *nir)
+{
+   return nir_shader_intrinsics_pass(nir, midgard_lower_fp16_derivatives_instr,
+                                     nir_metadata_control_flow, NULL);
+}
+
 void
 midgard_postprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
 {
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, midgard_nir_lower_fp16_derivatives);
+
    midgard_lower_texture_nir(nir, gpu_id);
 
    if (nir->info.stage == MESA_SHADER_VERTEX) {

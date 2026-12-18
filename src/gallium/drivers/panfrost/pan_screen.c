@@ -910,6 +910,7 @@ panfrost_init_screen_caps(struct panfrost_screen *screen)
 
    caps->astc_decode_mode = dev->arch >= 9 && (dev->compressed_formats & (1 << 30));
 
+   caps->fp16 = !(dev->debug & PAN_DBG_NOFP16);
    caps->min_line_width =
    caps->min_line_width_aa =
    caps->min_point_size =
