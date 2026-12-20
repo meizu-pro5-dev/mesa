@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2024 Collabora Ltd.
  * SPDX-License-Identifier: MIT
@@ -445,3 +446,5 @@ panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
 
    return VK_SUCCESS;
 }
+
+#endif

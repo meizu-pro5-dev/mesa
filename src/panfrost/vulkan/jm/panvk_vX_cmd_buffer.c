@@ -30,6 +30,7 @@
 #include "pan_encoder.h"
 #include "pan_props.h"
 #include "pan_samples.h"
+#include "pan_tiling.h"
 
 #include "vk_descriptor_update_template.h"
 #include "vk_format.h"
@@ -123,8 +124,14 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
          panvk_cmd_alloc_dev_mem(cmdbuf, tls, batch->wls_total_size, 4096).gpu;
    }
 
-   if (batch->tls.cpu)
+   if (batch->tls.cpu && (PAN_ARCH >= 6 || !batch->fb.desc.cpu)) {
+#if PAN_ARCH == 5
+      GENX(pan_emit_tls)(&batch->tlsinfo,
+                         pan_section_ptr(batch->tls.cpu, FRAMEBUFFER, LOCAL_STORAGE));
+#else
       GENX(pan_emit_tls)(&batch->tlsinfo, batch->tls.cpu);
+#endif
+   }
 
    if (batch->fb.desc.cpu &&
        (cmdbuf->cur_batch->vtc_jc.first_tiler ||
@@ -183,6 +190,11 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
          fbd_info.frame_shaders.dcd_pointer += layer_id * 3 * pan_size(DRAW);
          tagged_fbd_ptr |= GENX(pan_emit_fb_desc)(&fbd_info, fbd.cpu);
 
+#if PAN_ARCH == 5
+         memcpy(&batch->tiler.ctx_templ,
+                pan_section_ptr(batch->fb.desc.cpu, FRAMEBUFFER, TILER),
+                sizeof(batch->tiler.ctx_templ));
+#endif
          result = panvk_cmd_prepare_fragment_job(cmdbuf, tagged_fbd_ptr);
          if (result != VK_SUCCESS)
             break;
@@ -234,6 +246,33 @@ panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf, bool gfx)
    struct panvk_batch *batch = cmdbuf->cur_batch;
 
    assert(batch);
+#if PAN_ARCH == 5
+   if (gfx) {
+      VkResult result = panvk_per_arch(cmd_alloc_fb_desc)(cmdbuf);
+      if (result != VK_SUCCESS)
+         return result;
+      struct mali_framebuffer_pointer_packed tag;
+      pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
+         cfg.zs_crc_extension_present = pan_fb_has_zs(&cmdbuf->state.gfx.render.fb.layout);
+         cfg.render_target_count = MAX2(cmdbuf->state.gfx.render.fb.layout.rt_count, 1);
+      }
+      batch->tls.cpu = batch->fb.desc.cpu;
+      batch->tls.gpu = batch->fb.desc.gpu | tag.opaque[0];
+      return VK_SUCCESS;
+   }
+   if (!batch->tls.gpu) {
+      batch->tls = panvk_cmd_alloc_desc(cmdbuf, FRAMEBUFFER);
+      if (!batch->tls.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      memset(batch->tls.cpu, 0, pan_size(FRAMEBUFFER));
+      struct mali_framebuffer_pointer_packed tag;
+      pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
+         cfg.render_target_count = 1;
+      }
+      batch->tls.gpu |= tag.opaque[0];
+   }
+   return VK_SUCCESS;
+#else
    if (!batch->tls.gpu) {
       batch->tls = panvk_cmd_alloc_desc(cmdbuf, LOCAL_STORAGE);
       if (!batch->tls.gpu)
@@ -241,12 +280,55 @@ panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf, bool gfx)
    }
 
    return VK_SUCCESS;
+#endif
 }
 
 VkResult
 panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
                                           uint32_t layer_idx)
 {
+#if PAN_ARCH == 5
+   struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   struct panvk_physical_device *pdev =
+      to_panvk_physical_device(dev->vk.physical);
+   struct panvk_batch *batch = cmdbuf->cur_batch;
+   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
+   if (batch->tiler.ctx.midgard.polygon_list)
+      return VK_SUCCESS;
+   bool draws = batch->vtc_jc.first_tiler != NULL;
+   bool hierarchy = !pdev->model->quirks.no_hierarchical_tiling;
+   unsigned size = pan_tiler_get_polygon_list_size(fb->width_px, fb->height_px,
+                                                   draws ? ~0u : 0, hierarchy);
+   struct pan_ptr list = panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, 4096);
+   if (!list.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   memset(list.cpu, 0, size);
+   if (!draws && !hierarchy)
+      *(uint32_t *)((uint8_t *)list.cpu + MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE) = 0xa0000000;
+   batch->tiler.ctx.midgard.polygon_list = list.gpu;
+   batch->tiler.ctx.midgard.no_hierarchical_tiling = !hierarchy;
+   batch->tiler.ctx.midgard.vertex_count = draws ? ~0u : 0;
+   batch->tiler.ctx.midgard.disable = !draws;
+   batch->tiler.ctx.midgard.heap.start = dev->tiler_heap->addr.dev;
+   batch->tiler.ctx.midgard.heap.size = pan_kmod_bo_size(dev->tiler_heap->bo);
+   if (draws) {
+      struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, WRITE_VALUE_JOB);
+      if (!job.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      pan_section_pack(job.cpu, WRITE_VALUE_JOB, HEADER, cfg) {
+         cfg.type = MALI_JOB_TYPE_WRITE_VALUE;
+         cfg.index = batch->vtc_jc.write_value_index;
+         cfg.next = batch->vtc_jc.first_job;
+      }
+      pan_section_pack(job.cpu, WRITE_VALUE_JOB, PAYLOAD, cfg) {
+         cfg.address = list.gpu;
+         cfg.type = MALI_WRITE_VALUE_TYPE_ZERO;
+      }
+      batch->vtc_jc.first_job = job.gpu;
+      util_dynarray_append(&batch->jobs, job.cpu);
+   }
+   return VK_SUCCESS;
+#else
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(cmdbuf->vk.base.device->physical);
@@ -306,6 +388,7 @@ out_set_layer_ctx:
       batch->tiler.ctx.bifrost.desc = tiler_desc;
 
    return VK_SUCCESS;
+#endif
 }
 
 struct panvk_batch *

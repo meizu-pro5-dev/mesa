@@ -572,6 +572,31 @@ static nir_def *
 load_tex_size(nir_builder *b, nir_deref_instr *deref, enum glsl_sampler_dim dim,
               bool is_array, const struct lower_desc_ctx *ctx)
 {
+#if PAN_ARCH == 5
+   if (dim != GLSL_SAMPLER_DIM_BUF) {
+      typedef struct panvk_midgard_texture_desc midgard_desc;
+      const unsigned width_offset = offsetof(midgard_desc, width);
+      const VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+      if (dim == GLSL_SAMPLER_DIM_1D && !is_array)
+         return nir_pad_vector_imm_int(
+            b, load_resource_deref_desc(b, deref, type, width_offset, 1, 32, ctx), 0, 4);
+      if (dim == GLSL_SAMPLER_DIM_3D)
+         return nir_pad_vector_imm_int(
+            b, load_resource_deref_desc(b, deref, type, width_offset, 3, 32, ctx), 0, 4);
+      if (!is_array)
+         return nir_pad_vector_imm_int(
+            b, load_resource_deref_desc(b, deref, type, width_offset, 2, 32, ctx), 0, 4);
+      nir_def *layers = load_resource_deref_desc(
+         b, deref, type, offsetof(midgard_desc, layers), 1, 32, ctx);
+      if (dim == GLSL_SAMPLER_DIM_1D) {
+         nir_def *w = load_resource_deref_desc(b, deref, type, width_offset, 1, 32, ctx);
+         return nir_pad_vector_imm_int(b, nir_vec2(b, w, layers), 0, 4);
+      }
+      nir_def *sz = load_resource_deref_desc(b, deref, type, width_offset, 2, 32, ctx);
+      return nir_pad_vector_imm_int(
+         b, nir_vec3(b, nir_channel(b, sz, 0), nir_channel(b, sz, 1), layers), 0, 4);
+   }
+#endif
    nir_def *loaded_size;
    if (dim == GLSL_SAMPLER_DIM_BUF) {
 #if PAN_ARCH >= 9
@@ -660,6 +685,11 @@ load_tex_levels(nir_builder *b, nir_deref_instr *deref,
                 enum glsl_sampler_dim dim, const struct lower_desc_ctx *ctx)
 {
    assert(dim != GLSL_SAMPLER_DIM_BUF);
+#if PAN_ARCH == 5
+   return load_resource_deref_desc(
+      b, deref, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      offsetof(struct panvk_midgard_texture_desc, levels), 1, 32, ctx);
+#endif
 
    /* LOD count is stored in word2[16:21] and has a minus(1) modifier. */
    nir_def *tex_word2 = load_resource_deref_desc(
@@ -681,6 +711,11 @@ load_tex_samples(nir_builder *b, nir_deref_instr *deref,
                  enum glsl_sampler_dim dim, const struct lower_desc_ctx *ctx)
 {
    assert(dim != GLSL_SAMPLER_DIM_BUF);
+#if PAN_ARCH == 5
+   return load_resource_deref_desc(
+      b, deref, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE,
+      offsetof(struct panvk_midgard_texture_desc, samples), 1, 32, ctx);
+#endif
 
    /* Sample count is stored in word3[13:25], and has a log2 modifier. */
    nir_def *tex_word3 = load_resource_deref_desc(

@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2024 Collabora Ltd.
  * SPDX-License-Identifier: MIT
@@ -13,7 +14,9 @@
 #include "genxml/gen_macros.h"
 #include "util/simple_mtx.h"
 #include "libpan_dgc.h"
+#if PAN_ARCH >= 6
 #include "libpan_shaders.h"
+#endif
 #include "panvk_macros.h"
 
 struct panvk_cmd_buffer;
@@ -36,5 +39,7 @@ void panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
                                       void *data, size_t data_size);
 
 #define MESA_DISPATCH_PRECOMP panvk_per_arch(dispatch_precomp)
+
+#endif
 
 #endif

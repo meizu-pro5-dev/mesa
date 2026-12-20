@@ -265,6 +265,7 @@ panvk_depth_range(const struct panvk_cmd_graphics_state *state,
    *z_max = MAX2(a, b);
 }
 
+#if PAN_ARCH >= 6
 static inline uint32_t
 panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
                                   const struct panvk_cmd_graphics_state *state,
@@ -280,6 +281,7 @@ panvk_select_tiler_hierarchy_mask(const struct panvk_physical_device *phys_dev,
 
    return hierarchy_mask;
 }
+#endif
 
 static inline bool
 fs_required(const struct panvk_cmd_graphics_state *state,

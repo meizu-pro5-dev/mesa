@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2024 Collabora Ltd.
  * Copyright 2022 Alyssa Rosenzweig
@@ -99,3 +100,5 @@ panvk_per_arch(precomp_cache_get)(struct panvk_precomp_cache *cache,
 
    return panvk_shader_only_variant(ret);
 }
+
+#endif

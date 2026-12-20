@@ -112,7 +112,9 @@ panvk_sampler_fill_desc(const struct VkSamplerCreateInfo *info,
       cfg.mipmap_mode =
          panvk_translate_sampler_mipmap_mode(info->mipmapMode);
       cfg.normalized_coordinates = !info->unnormalizedCoordinates;
+#if PAN_ARCH >= 6
       cfg.clamp_integer_array_indices = false;
+#endif
 
       /* Normalized float texture coordinates are rounded to fixed-point
        * before rounding to integer coordinates. When round_to_nearest_even is
@@ -128,9 +130,11 @@ panvk_sampler_fill_desc(const struct VkSamplerCreateInfo *info,
        *
        * [1]: https://gitlab.khronos.org/Tracker/vk-gl-cts/-/issues/5547
        */
+#if PAN_ARCH >= 6
       if (min_filter == VK_FILTER_NEAREST &&
           mag_filter == VK_FILTER_NEAREST)
          cfg.round_to_nearest_even = false;
+#endif
 
       cfg.lod_bias = info->mipLodBias;
       cfg.minimum_lod = info->minLod;
@@ -165,10 +169,12 @@ panvk_sampler_fill_desc(const struct VkSamplerCreateInfo *info,
       cfg.border_color_b = border_color.uint32[2];
       cfg.border_color_a = border_color.uint32[3];
 
+#if PAN_ARCH >= 6
       if (info->anisotropyEnable && info->maxAnisotropy > 1) {
          cfg.maximum_anisotropy = info->maxAnisotropy;
          cfg.lod_algorithm = MALI_LOD_ALGORITHM_ANISOTROPIC;
       }
+#endif
 
 #if PAN_ARCH >= 10
       cfg.reduction_mode = panvk_translate_reduction_mode(reduction_mode);

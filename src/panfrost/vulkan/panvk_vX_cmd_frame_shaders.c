@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2021 Collabora Ltd.
  * SPDX-License-Identifier: MIT
@@ -932,3 +933,5 @@ panvk_per_arch(cmd_get_frame_shaders)(struct panvk_cmd_buffer *cmdbuf,
 
    return VK_SUCCESS;
 }
+
+#endif

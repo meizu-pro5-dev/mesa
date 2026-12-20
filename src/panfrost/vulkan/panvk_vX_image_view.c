@@ -13,6 +13,7 @@
 #include "vk_format.h"
 #include "vk_log.h"
 
+#include "panvk_descriptor_set.h"
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
@@ -123,7 +124,9 @@ prepare_tex_descs(struct panvk_image_view *view)
    uint32_t tex_payload_size = GENX(pan_texture_estimate_payload_size)(&pview);
 
    struct panvk_pool_alloc_info alloc_info = {
-#if PAN_ARCH == 6
+#if PAN_ARCH == 5
+      .alignment = pan_alignment(TEXTURE),
+#elif PAN_ARCH == 6
       .alignment = pan_alignment(SURFACE_WITH_STRIDE),
 #elif PAN_ARCH == 7
       .alignment = (plane_count > 1)
@@ -133,7 +136,11 @@ prepare_tex_descs(struct panvk_image_view *view)
       .alignment = pan_alignment(NULL_PLANE) * (plane_count > 1 ? 2 : 1),
 #endif
 
+#if PAN_ARCH == 5
+      .size = (pan_size(TEXTURE) + tex_payload_size) * plane_count,
+#else
       .size = tex_payload_size * plane_count,
+#endif
    };
 
 #if PAN_ARCH >= 9
@@ -175,8 +182,27 @@ prepare_tex_descs(struct panvk_image_view *view)
             pview.planes[0] = view->pview.planes[plane];
             pview.format = vk_format_to_pipe_format(plane_format);
 
+#if PAN_ARCH == 5
+            uint64_t texture_gpu = ptr.gpu;
+            void *header = ptr.cpu;
+            ptr = pan_ptr_offset(ptr, pan_size(TEXTURE));
+            GENX(pan_sampled_texture_emit)(&pview, header, &ptr);
+            const struct panvk_midgard_texture_desc mdg_desc = {
+               .pointer = texture_gpu,
+               .width = view->vk.extent.width,
+               .height = view->vk.extent.height,
+               .depth = view->vk.extent.depth,
+               .layers = view->pview.dim == MALI_TEXTURE_DIMENSION_CUBE
+                            ? view->vk.layer_count / 6
+                            : view->vk.layer_count,
+               .levels = view->vk.level_count,
+               .samples = view->pview.nr_samples,
+            };
+            memcpy(&view->descs.tex[plane], &mdg_desc, sizeof(mdg_desc));
+#else
             GENX(pan_sampled_texture_emit)(&pview, &view->descs.tex[plane],
                                            &ptr);
+#endif
 #if PAN_ARCH >= 9
             if (has_storage) {
                GENX(pan_storage_texture_emit)(
@@ -188,7 +214,26 @@ prepare_tex_descs(struct panvk_image_view *view)
             ptr = pan_ptr_offset(ptr, tex_payload_size);
          }
       } else {
+#if PAN_ARCH == 5
+         uint64_t texture_gpu = ptr.gpu;
+         void *header = ptr.cpu;
+         ptr = pan_ptr_offset(ptr, pan_size(TEXTURE));
+         GENX(pan_sampled_texture_emit)(&pview, header, &ptr);
+         const struct panvk_midgard_texture_desc mdg_desc = {
+            .pointer = texture_gpu,
+            .width = view->vk.extent.width,
+            .height = view->vk.extent.height,
+            .depth = view->vk.extent.depth,
+            .layers = view->pview.dim == MALI_TEXTURE_DIMENSION_CUBE
+                         ? view->vk.layer_count / 6
+                         : view->vk.layer_count,
+            .levels = view->vk.level_count,
+            .samples = view->pview.nr_samples,
+         };
+         memcpy(&view->descs.tex[0], &mdg_desc, sizeof(mdg_desc));
+#else
          GENX(pan_sampled_texture_emit)(&pview, &view->descs.tex[0], &ptr);
+#endif
 #if PAN_ARCH >= 9
          if (has_storage)
             GENX(pan_storage_texture_emit)(&pview, &view->descs.storage_tex[0],

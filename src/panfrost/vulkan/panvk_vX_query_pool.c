@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2024 Collabora Ltd.
  * Copyright © 2025 Arm Ltd.
@@ -298,3 +299,5 @@ panvk_per_arch(GetQueryPoolResults)(VkDevice _device, VkQueryPool queryPool,
 
    return status;
 }
+
+#endif

@@ -435,6 +435,14 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
     * This would give us a better place to do panvk-specific lowering.
     */
    pan_nir_lower_texture_early(nir, pdev->kmod.dev->props.gpu_id);
+#if PAN_ARCH == 5
+   const struct nir_lower_sysvals_to_varyings_options mdg_sysvals = {
+      .frag_coord = true,
+      .point_coord = true,
+      .front_face = true,
+   };
+   NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &mdg_sysvals);
+#endif
    NIR_PASS(_, nir, nir_lower_system_values);
 
    nir_lower_compute_system_values_options options = {
@@ -930,9 +938,42 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
    lower_load_push_consts(nir, shader);
 
+#if PAN_ARCH == 5
+   {
+      unsigned push_ubo =
+         shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_UBO] +
+         shader->desc_info.dyn_ubos.count;
+      unsigned push_range = MAX2(shader->fau.total_count * 8u, 16u);
+      nir_foreach_function_impl(impl, nir) {
+         nir_builder b = nir_builder_create(impl);
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr_safe(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic)
+                  continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               if (intr->intrinsic != nir_intrinsic_load_push_constant)
+                  continue;
+               b.cursor = nir_before_instr(instr);
+               nir_def *off =
+                  nir_iadd_imm(&b, intr->src[0].ssa, nir_intrinsic_base(intr));
+               nir_def *val = nir_load_ubo(
+                  &b, intr->def.num_components, intr->def.bit_size,
+                  nir_imm_int(&b, push_ubo), off, .align_mul = 4,
+                  .align_offset = nir_intrinsic_base(intr) % 4,
+                  .range_base = 0, .range = push_range);
+               nir_def_replace(&intr->def, val);
+            }
+         }
+      }
+      nir_progress(true, nir_shader_get_entrypoint(nir),
+                   nir_metadata_control_flow);
+   }
+   input.fau_consts.max_amount = 0;
+#else
    /* Allow the remaining FAU space to be filled with constants. */
    input.fau_consts.max_amount =
       2 * (FAU_WORD_COUNT - shader->fau.total_count);
+#endif
    input.fau_consts.offset = shader->fau.total_count * 2;
    input.fau_consts.values = &shader->info.fau_consts[0];
    assert(input.fau_consts.max_amount <= ARRAY_SIZE(shader->info.fau_consts));
@@ -996,7 +1037,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    /* Patch the descriptor count */
    shader->info.ubo_count =
       shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_UBO] +
-      shader->desc_info.dyn_ubos.count;
+      shader->desc_info.dyn_ubos.count + (PAN_ARCH == 5 ? 1 : 0);
    shader->info.texture_count =
       shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_TEXTURE];
    shader->info.sampler_count =
@@ -1015,7 +1056,9 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
          (shader->info.attributes_read & VERT_BIT_GENERIC_ALL) >>
          VERT_ATTRIB_GENERIC0;
 
-      shader->info.attribute_count = util_last_bit(gen_attribs);
+      shader->info.attribute_count = PAN_ARCH == 5
+         ? MAX2(shader->info.attribute_count, util_last_bit(gen_attribs))
+         : util_last_bit(gen_attribs);
 
       /* NULL IDVS shaders are not allowed. */
       if (!bin_size)
@@ -2140,7 +2183,7 @@ varying_format(gl_varying_slot loc, enum pipe_format pfmt)
 }
 
 static VkResult
-emit_varying_attrs(struct panvk_pool *desc_pool,
+emit_varying_attrs(struct panvk_pool *desc_pool, mesa_shader_stage stage,
                    const struct pan_varying_layout *varyings,
                    const unsigned *bit_sizes, const unsigned *buf_offsets,
                    struct panvk_priv_mem *mem)
@@ -2191,7 +2234,19 @@ emit_varying_attrs(struct panvk_pool *desc_pool,
                cfg.offset = buf_offsets[loc];
                cfg.format = varying_format(loc, pfmt);
             }
-            cfg.offset_enable = false;
+#if PAN_ARCH == 5
+            if (stage == MESA_SHADER_FRAGMENT &&
+                (loc == VARYING_SLOT_POS || loc == VARYING_SLOT_PNTC ||
+                 loc == VARYING_SLOT_FACE)) {
+               cfg.buffer_index = loc == VARYING_SLOT_POS ? PANVK_VARY_BUF_FRAGCOORD :
+                                  loc == VARYING_SLOT_PNTC ? PANVK_VARY_BUF_PNTCOORD :
+                                  PANVK_VARY_BUF_FACE;
+               cfg.offset = 0;
+               cfg.format = ((loc == VARYING_SLOT_FACE ? MALI_R32I : MALI_RGBA32F) << 12) |
+                            pan_get_default_swizzle(loc == VARYING_SLOT_FACE ? 1 : 4);
+            }
+#endif
+            cfg.offset_enable = PAN_ARCH <= 5;
          }
       }
    }
@@ -2263,14 +2318,15 @@ panvk_per_arch(link_shaders)(struct panvk_pool *desc_pool,
    }
 
    panvk_shader_link_cleanup(link);
-   VkResult result = emit_varying_attrs(desc_pool, vs_layout, buf_sizes,
-                                        buf_offsets, &link->vs.attribs);
+   VkResult result = emit_varying_attrs(desc_pool, MESA_SHADER_VERTEX, vs_layout,
+                                        buf_sizes, buf_offsets, &link->vs.attribs);
    if (result != VK_SUCCESS)
       return result;
 
    if (fs) {
       pan_varying_layout_require_format(&fs->info.varyings.formats);
-      result = emit_varying_attrs(desc_pool, &fs->info.varyings.formats,
+      result = emit_varying_attrs(desc_pool, MESA_SHADER_FRAGMENT,
+                                  &fs->info.varyings.formats,
                                   buf_sizes, buf_offsets, &link->fs.attribs);
       if (result != VK_SUCCESS)
          return result;

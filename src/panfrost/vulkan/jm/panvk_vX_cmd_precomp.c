@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2024 Collabora Ltd.
  * SPDX-License-Identifier: MIT
@@ -89,3 +90,5 @@ panvk_per_arch(dispatch_precomp)(struct panvk_precomp_ctx *ctx,
                   suppress_prefetch, grid.jm.local_dep, grid.jm.global_dep,
                   &job, false);
 }
+
+#endif

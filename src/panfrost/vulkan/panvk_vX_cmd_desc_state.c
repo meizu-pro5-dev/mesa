@@ -196,6 +196,13 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
       uint32_t desc_size =
          i == PANVK_BIFROST_DESC_TABLE_UBO ? 8 : PANVK_DESCRIPTOR_SIZE;
 
+#if PAN_ARCH == 5
+      if (i == PANVK_BIFROST_DESC_TABLE_UBO)
+         desc_count++;
+      if (i == PANVK_BIFROST_DESC_TABLE_TEXTURE)
+         desc_size = sizeof(uint64_t);
+#endif
+
       if (!desc_count)
          continue;
 
@@ -205,6 +212,9 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
       shader_desc_state->tables[i] = ptr.gpu;
+#if PAN_ARCH == 5
+      shader_desc_state->table_hosts[i] = ptr.cpu;
+#endif
 
       if (i == PANVK_BIFROST_DESC_TABLE_UBO)
          panvk_cmd_fill_dyn_ubos(desc_state, shader, ptr.cpu, desc_count);
@@ -218,6 +228,9 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
          shader_desc_state->img_attrib_table = ptr.gpu;
+#if PAN_ARCH == 5
+         shader_desc_state->img_attrib_host = ptr.cpu;
+#endif
       }
    }
 
@@ -233,7 +246,9 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
 
       /* Emit a dummy sampler if we have to. */
       pan_cast_and_pack(sampler.cpu, SAMPLER, cfg) {
+#if PAN_ARCH >= 6
          cfg.clamp_integer_array_indices = false;
+#endif
       }
 
       shader_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER] = sampler.gpu;

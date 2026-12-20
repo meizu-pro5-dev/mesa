@@ -166,7 +166,7 @@ lower_input_attachment_load(nir_builder *b, nir_intrinsic_instr *intr,
       }
       nir_push_else(b, NULL);
       {
-#if PAN_ARCH < 9
+#if PAN_ARCH >= 6 && PAN_ARCH < 9
          /* On v7, we need to pass the depth format around. If we use a
           * conversion of zero, like we do on v9+, the GPU reports an
           * INVALID_INSTR_ENC. */

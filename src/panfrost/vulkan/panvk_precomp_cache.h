@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2024 Collabora Ltd.
  * SPDX-License-Identifier: MIT
@@ -14,7 +15,9 @@
 #include "genxml/gen_macros.h"
 #include "util/simple_mtx.h"
 #include "libpan_dgc.h"
+#if PAN_ARCH >= 6
 #include "libpan_shaders.h"
+#endif
 #include "pan_shader.h"
 #include "panvk_macros.h"
 #include "panvk_mempool.h"
@@ -39,5 +42,7 @@ void panvk_per_arch(precomp_cache_cleanup)(struct panvk_precomp_cache *cache);
 const struct panvk_shader_variant *
    panvk_per_arch(precomp_cache_get)(struct panvk_precomp_cache *cache,
                                      unsigned program);
+
+#endif
 
 #endif

@@ -11,7 +11,7 @@ panvk_entrypoints = custom_target(
   command : [
     prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
     '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'panvk',
-    '--device-prefix', 'panvk_v6', '--device-prefix', 'panvk_v7',
+    '--device-prefix', 'panvk_v5', '--device-prefix', 'panvk_v6', '--device-prefix', 'panvk_v7',
     '--device-prefix', 'panvk_v9', '--device-prefix', 'panvk_v10',
     '--device-prefix', 'panvk_v12', '--device-prefix', 'panvk_v13',
     '--beta', with_vulkan_beta.to_string()
@@ -55,6 +55,15 @@ panvk_deps = []
 panvk_flags = []
 panvk_per_arch_libs = []
 
+midgard_archs = [5]
+midgard_inc_dir = ['midgard']
+midgard_files = [
+  'midgard/panvk_v5_blend.c',
+  'midgard/panvk_v5_cmd_fb_preload.c',
+  'midgard/panvk_v5_meta_desc_copy.c',
+  'midgard/panvk_v5_query.c',
+]
+
 bifrost_archs = [6, 7]
 bifrost_inc_dir = ['bifrost']
 bifrost_files = [
@@ -69,7 +78,7 @@ fifthgen_archs = [12, 13]
 fifthgen_inc_dir = ['fifthgen']
 fifthgen_files = []
 
-jm_archs = [6, 7]
+jm_archs = [5, 6, 7]
 jm_inc_dir = ['jm']
 jm_files = [
   'jm/panvk_vX_bind_queue.c',
@@ -125,11 +134,15 @@ common_per_arch_files = [
   sha1_h,
 ]
 
-foreach arch : [6, 7, 10, 12, 13]
+foreach arch : [5, 6, 7, 10, 12, 13]
   per_arch_files = common_per_arch_files
   inc_panvk_per_arch = []
+  arch_libpan_dep = arch >= 6 ? [idep_libpan_per_arch[arch.to_string()]] : []
 
-  if arch in bifrost_archs
+  if arch in midgard_archs
+    inc_panvk_per_arch += midgard_inc_dir
+    per_arch_files += midgard_files
+  elif arch in bifrost_archs
     inc_panvk_per_arch += bifrost_inc_dir
     per_arch_files += bifrost_files
   elif arch in valhall_archs
@@ -166,7 +179,7 @@ foreach arch : [6, 7, 10, 12, 13]
       idep_mesautil,
       dep_libdrm,
       dep_valgrind,
-      idep_libpan_per_arch[arch.to_string()],
+      arch_libpan_dep,
     ],
     c_args : [no_override_init_args, panvk_flags, '-DPAN_ARCH=@0@'.format(arch)],
     gnu_symbol_visibility : 'hidden',

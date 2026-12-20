@@ -25,7 +25,9 @@
 #include "panvk_instance.h"
 #include "panvk_macros.h"
 #include "panvk_physical_device.h"
+#if PAN_ARCH >= 6
 #include "panvk_precomp_cache.h"
+#endif
 #include "panvk_priv_bo.h"
 #include "panvk_queue.h"
 #include "panvk_utrace.h"

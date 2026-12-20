@@ -746,12 +746,13 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
 
       VkFormat fmt = cmdbuf->state.gfx.render.color_attachments.fmts[i];
       enum pipe_format pfmt = vk_format_to_pipe_format(fmt);
-      struct mali_internal_conversion_packed conv;
       uint32_t ia_idx = ial->color_map[i] + 1;
       assert(ia_idx < ARRAY_SIZE(iam));
 
       iam[ia_idx].target = PANVK_COLOR_ATTACHMENT(i);
 
+#if PAN_ARCH >= 6
+      struct mali_internal_conversion_packed conv;
       bool dithered = cmdbuf->state.gfx.render.flags &
                       VK_RENDERING_ENABLE_LEGACY_DITHERING_BIT_EXT;
 
@@ -767,6 +768,10 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
       }
 
       iam[ia_idx].conversion = conv.opaque[0];
+#else
+      (void)pfmt;
+      iam[ia_idx].conversion = 0;
+#endif
    }
 
    if (ial->depth_att != MESA_VK_ATTACHMENT_UNUSED) {
@@ -776,7 +781,7 @@ prepare_iam_sysvals(struct panvk_cmd_buffer *cmdbuf, BITSET_WORD *dirty_sysvals)
       assert(ia_idx < ARRAY_SIZE(iam));
       iam[ia_idx].target = PANVK_ZS_ATTACHMENT;
 
-#if PAN_ARCH < 9
+#if PAN_ARCH >= 6 && PAN_ARCH < 9
       /* On v7, we need to pass the depth format around. If we use a conversion
        * of zero, like we do on v9+, the GPU reports an INVALID_INSTR_ENC. */
       VkFormat fmt = cmdbuf->state.gfx.render.z_attachment.fmt;

@@ -41,9 +41,12 @@ panvk_per_arch(cmd_prepare_push_uniforms)(
       return VK_SUCCESS;
    }
 
+   uint32_t push_bytes = shader->fau.total_count * sizeof(uint64_t) * repeat_count;
+#if PAN_ARCH == 5
+   push_bytes = ALIGN_POT(MAX2(push_bytes, 16u), 16u);
+#endif
    struct pan_ptr push_uniforms = panvk_cmd_alloc_dev_mem(
-      cmdbuf, desc, shader->fau.total_count * sizeof(uint64_t) * repeat_count,
-      sizeof(uint64_t));
+      cmdbuf, desc, push_bytes, PAN_ARCH == 5 ? 16 : sizeof(uint64_t));
 
    if (!push_uniforms.gpu)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;

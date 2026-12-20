@@ -12,9 +12,15 @@
 #include "csf/panvk_instr.h"
 #endif
 
+#if PAN_ARCH >= 6
 #include "panvk_cmd_precomp.h"
+#endif
+#if PAN_ARCH >= 6
 #include "libpan.h"
+#endif
+#if PAN_ARCH >= 6
 #include "libpan_dgc.h"
+#endif
 
 static bool
 copy_to_image_use_gfx_pipeline(struct panvk_image *dst_img)

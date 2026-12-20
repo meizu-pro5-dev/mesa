@@ -16,7 +16,9 @@
 #include "panvk_cmd_alloc.h"
 #include "panvk_cmd_buffer.h"
 #include "panvk_cmd_desc_state.h"
+#if PAN_ARCH >= 6
 #include "panvk_cmd_precomp.h"
+#endif
 #include "panvk_device.h"
 #include "panvk_entrypoints.h"
 #include "panvk_macros.h"
@@ -29,6 +31,10 @@
 #include "pan_props.h"
 
 #include <vulkan/vulkan_core.h>
+
+#if PAN_ARCH == 5
+#include "../midgard/panvk_v5_dispatch.h"
+#endif
 
 uint64_t
 panvk_per_arch(cmd_dispatch_prepare_tls)(
@@ -51,8 +57,15 @@ panvk_per_arch(cmd_dispatch_prepare_tls)(
       unsigned core_id_range;
 
       pan_query_core_count(&phys_dev->kmod.dev->props, &core_id_range);
+#if PAN_ARCH == 5
+      uint64_t inst = dim ? ((uint64_t)util_next_power_of_two(dim->x) *
+                             util_next_power_of_two(dim->y) *
+                             util_next_power_of_two(dim->z)) : 128;
+      batch->tlsinfo.wls.instances = indirect ? 128 : MIN2(inst, 128);
+#else
       batch->tlsinfo.wls.instances = pan_calc_wls_instances(
          &cs->cs.local_size, &phys_dev->kmod.dev->props, indirect ? NULL : dim);
+#endif
       batch->wls_total_size = pan_calc_total_wls_size(
          batch->tlsinfo.wls.size, batch->tlsinfo.wls.instances, core_id_range);
    }
@@ -130,12 +143,20 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 
    util_dynarray_append(&batch->jobs, job.cpu);
 
+#if PAN_ARCH == 5
+   pan_pack_work_groups_compute(
+      pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION),
+      indirect ? 1 : wg_count.x, indirect ? 1 : wg_count.y, indirect ? 1 : wg_count.z,
+      cs->cs.local_size.x, cs->cs.local_size.y, cs->cs.local_size.z,
+      false, indirect);
+#else
    if (!indirect) {
       pan_pack_work_groups_compute(
          pan_section_ptr(job.cpu, COMPUTE_JOB, INVOCATION), wg_count.x,
          wg_count.y, wg_count.z, cs->cs.local_size.x,
          cs->cs.local_size.y, cs->cs.local_size.z, false, false);
    }
+#endif
 
    pan_section_pack(job.cpu, COMPUTE_JOB, PARAMETERS, cfg) {
       cfg.job_task_split = util_logbase2_ceil(cs->cs.local_size.x + 1) +
@@ -143,6 +164,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
                            util_logbase2_ceil(cs->cs.local_size.z + 1);
    }
 
+#if PAN_ARCH == 5
+   panvk_midgard_bind_push_ubo(cs, cs_desc_state, cmdbuf->state.compute.push_uniforms);
+#endif
    pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {
       cfg.state = panvk_priv_mem_dev_addr(cs->rsd);
       cfg.attributes = cs_desc_state->img_attrib_table;
@@ -157,6 +181,20 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
 
    unsigned indirect_dep = 0;
    if (indirect) {
+#if PAN_ARCH == 5
+      uint64_t nwg_addr = 0;
+      if (shader_uses_sysval(cs, compute, num_work_groups.x)) {
+         nwg_addr = cmdbuf->state.compute.push_uniforms +
+                    shader_remapped_sysval_offset(
+                       cs, sysval_offset(compute, num_work_groups.x));
+      }
+      result = panvk_v5_emit_dispatch_patch(cmdbuf, info->indirect.buffer_dev_addr,
+                                            job, nwg_addr, &indirect_dep);
+      if (result != VK_SUCCESS) {
+         vk_command_buffer_set_error(&cmdbuf->vk, result);
+         return;
+      }
+#else
       /* We redirect write to memory sink for null pointers */
       uint64_t num_work_groups_x_sysval_addr = 0x8ull << 60;
       uint64_t num_work_groups_y_sysval_addr = 0x8ull << 60;
@@ -195,6 +233,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
          num_work_groups_x_sysval_addr, num_work_groups_y_sysval_addr,
          num_work_groups_z_sysval_addr);
       indirect_dep = batch->vtc_jc.job_index;
+#endif
    }
 
    util_dynarray_append(&batch->jobs, job.cpu);
@@ -206,8 +245,9 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
          : indirect_dep;
 
    pan_jc_add_job(&batch->vtc_jc,
-                  indirect ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_COMPUTE,
-                  false, false, 0, copy_desc_dep, &job, false);
+                  (PAN_ARCH >= 6 && indirect) ? MALI_JOB_TYPE_NOT_STARTED : MALI_JOB_TYPE_COMPUTE,
+                  PAN_ARCH == 5 && indirect, PAN_ARCH == 5 && indirect,
+                  0, copy_desc_dep, &job, false);
 
    panvk_per_arch(cmd_close_batch)(cmdbuf);
    clear_dirty_after_dispatch(cmdbuf);

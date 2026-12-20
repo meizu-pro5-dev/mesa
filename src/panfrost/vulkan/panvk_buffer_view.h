@@ -20,11 +20,18 @@
 
 struct panvk_buffer_view {
    struct vk_buffer_view vk;
+#if PAN_ARCH == 5
+   struct panvk_priv_mem mem;
+#endif
 
    struct {
 #if PAN_ARCH >= 9
       struct mali_buffer_packed buf;
+#elif PAN_ARCH >= 6
+      struct mali_attribute_buffer_packed attrib_buf;
+      struct mali_attribute_packed attrib;
 #else
+      struct mali_texture_packed tex;
       struct mali_attribute_buffer_packed attrib_buf;
       struct mali_attribute_packed attrib;
 #endif

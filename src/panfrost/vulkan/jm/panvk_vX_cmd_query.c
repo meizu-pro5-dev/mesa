@@ -1,3 +1,4 @@
+#if PAN_ARCH >= 6
 /*
  * Copyright © 2024 Collabora Ltd. and Red Hat Inc.
  * SPDX-License-Identifier: MIT
@@ -257,3 +258,5 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    panvk_meta_copy_query_pool_results(cmd, pool, firstQuery, queryCount,
                                       dst_addr, stride, flags);
 }
+
+#endif
