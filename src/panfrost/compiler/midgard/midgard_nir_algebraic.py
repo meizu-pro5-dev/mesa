@@ -25,9 +25,24 @@ algebraic = [
    (('unpack_64_2x32', a), ('vec2', ('u2u32', a), ('u2u32', ('ushr', a, 32)))),
    (('unpack_64_2x32_split_x', a), ('u2u32', a)),
    (('unpack_64_2x32_split_y', a), ('u2u32', ('ushr', a, 32))),
+   (('ffma', a, b, c), ('fadd', ('fmul', a, b), c)),
+   (('extract_u16', 'a@32', 0), ('iand', ('ushr', a, 0), 65535)),
+   (('insert_u16', 'a@32', 0), ('ishl', ('iand', a, 65535), 0)),
+   (('extract_u16', 'a@32', 1), ('iand', ('ushr', a, 16), 65535)),
+   (('insert_u16', 'a@32', 1), ('ishl', ('iand', a, 65535), 16)),
+   (('extract_u8', 'a@32', 0), ('iand', ('ushr', a, 0), 255)),
+   (('insert_u8', 'a@32', 0), ('ishl', ('iand', a, 255), 0)),
+   (('extract_u8', 'a@32', 1), ('iand', ('ushr', a, 8), 255)),
+   (('insert_u8', 'a@32', 1), ('ishl', ('iand', a, 255), 8)),
+   (('extract_u8', 'a@32', 2), ('iand', ('ushr', a, 16), 255)),
+   (('insert_u8', 'a@32', 2), ('ishl', ('iand', a, 255), 16)),
+   (('extract_u8', 'a@32', 3), ('iand', ('ushr', a, 24), 255)),
+   (('insert_u8', 'a@32', 3), ('ishl', ('iand', a, 255), 24)),
 ]
 
 algebraic_late = [
+    (('b2i64', a), ('u2u64', ('b2i32', a))),
+
     # Likewise we want fsub lowered but not isub
     (('fsub', a, b), ('fadd', a, ('fneg', b))),
 

@@ -1200,7 +1200,13 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
     * this will be in sadd, we boost this to prevent scheduling csel into
     * smul */
 
-   if (writeout && (branch->constants.u32[0] || ctx->inputs->is_blend)) {
+   bool multi_writeout = false;
+   for (unsigned rt = 0; rt < ARRAY_SIZE(ctx->writeout_branch); ++rt) {
+      for (unsigned smp = 0; smp < MIDGARD_MAX_SAMPLE_ITER; ++smp)
+         multi_writeout |= (rt || smp) && ctx->writeout_branch[rt][smp];
+   }
+
+   if (writeout && (branch->constants.u32[0] || ctx->inputs->is_blend || multi_writeout)) {
       sadd = ralloc(ctx, midgard_instruction);
       *sadd = v_mov(~0, make_compiler_temp(ctx));
       sadd->unit = UNIT_SADD;

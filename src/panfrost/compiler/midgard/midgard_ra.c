@@ -1712,7 +1712,7 @@ mir_compute_interference(compiler_context *ctx, struct lcra_state *l)
                if (!live[i])
                   continue;
 
-               for (unsigned j = 0; j < 4; j++) {
+               for (unsigned j = 0; j < 8; j++) {
                   lcra_add_node_interference(l, ctx->temp_count + j, 0xFFFF, i,
                                              live[i]);
                }
@@ -1805,7 +1805,7 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
    if (!ctx->temp_count)
       return NULL;
 
-   struct lcra_state *l = lcra_alloc_equations(ctx->temp_count + 4, 5, legacy);
+   struct lcra_state *l = lcra_alloc_equations(ctx->temp_count + 8, 5, legacy);
    unsigned node_r1 = ctx->temp_count + 1;
 
    l->class_start[REG_CLASS_WORK] = 16 * 0;
@@ -1861,6 +1861,17 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
             if (s < ctx->temp_count)
                min_alignment[s] = MAX2((size == 64) ? 3 : 2, min_alignment[s]);
          }
+      }
+
+      if (ins->type == TAG_LOAD_STORE_4 && OP_IS_IMAGE(ins->op)) {
+         unsigned s = ins->src[1];
+         if (s < ctx->temp_count)
+            min_alignment[s] =
+               MAX2(ins->load_store.bitsize_toggle ? 3 : 2, min_alignment[s]);
+      }
+
+      if (ins->type == TAG_TEXTURE_4 && ins->src[0] < ctx->temp_count) {
+         min_alignment[ins->src[0]] = MAX2(3, min_alignment[ins->src[0]]);
       }
 
       /* Inspect sources */
@@ -2006,7 +2017,7 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
          l->solutions[ins->dest] = (16 * 1) + COMPONENT_W * 4;
    }
 
-   for (unsigned i = 0; i < 4; ++i) {
+   for (unsigned i = 0; i < 8; ++i) {
       unsigned rn = ctx->temp_count + i;
       l->solutions[rn] = 16 * i;
       l->shape_class[rn] = R22_CLS_VEC4;
@@ -2547,6 +2558,27 @@ install_registers_instr(compiler_context *ctx, struct lcra_state *l,
       if (ins->src[3] != ~0) {
          ins->src[3] = SSA_FIXED_REGISTER(offset.reg);
          ins->swizzle[3][0] = offset.offset / 4;
+      }
+
+      if (ins->src[0] != ~0) {
+         struct phys_reg idx = index_to_reg(ctx, l, ins->src[0], src_shift[0]);
+         assert(!(idx.offset & 3));
+         const unsigned comp = idx.offset / 4;
+         assert(comp + 1 < 4);
+         for (unsigned k = 0; k < 2; ++k) {
+            midgard_tex_register_select sel = {
+               .full = 1,
+               .select = idx.reg & 1,
+               .component = comp + k,
+            };
+            uint8_t packed;
+            memcpy(&packed, &sel, sizeof(packed));
+            if (k == 0 && ins->texture.texture_register)
+               ins->texture.texture_handle = packed;
+            if (k == 1 && ins->texture.sampler_register)
+               ins->texture.sampler_handle = packed;
+         }
+         ins->src[0] = SSA_FIXED_REGISTER(idx.reg);
       }
 
       break;

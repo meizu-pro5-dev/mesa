@@ -336,6 +336,8 @@ mem_access_size_align_cb(nir_intrinsic_op intrin, uint8_t bytes,
       bit_size = 8;
    else if ((bytes & 2) || (align == 2))
       bit_size = 16;
+   else if (bit_size == 64 && !(bytes & 7) && align >= 8)
+      bit_size = 64;
    else if (bit_size >= 32)
       bit_size = 32;
 
@@ -353,6 +355,21 @@ static uint8_t
 lower_vec816_alu(const nir_instr *instr, const void *cb_data)
 {
    return 4;
+}
+
+static bool
+midgard_lower_shared_cmpxchg(nir_builder *b, nir_intrinsic_instr *intr, UNUSED void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_shared_atomic_swap)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *offset = nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr));
+   nir_def *addr = nir_iadd(b, nir_load_shared_base_ptr(b, 1, 64), nir_u2u64(b, offset));
+   nir_def *res = nir_global_atomic_swap(b, intr->def.bit_size, addr, intr->src[1].ssa,
+                                         intr->src[2].ssa,
+                                         .atomic_op = nir_intrinsic_atomic_op(intr));
+   nir_def_replace(&intr->def, res);
+   return true;
 }
 
 void
@@ -470,6 +487,9 @@ midgard_postprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
 
    NIR_PASS(_, nir, nir_lower_frexp);
    NIR_PASS(_, nir, midgard_nir_lower_global_load);
+
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, midgard_lower_shared_cmpxchg,
+            nir_metadata_control_flow, NULL);
 
    NIR_PASS(_, nir, nir_lower_int64);
    /* bit_count and bitfield_reverse: GL state tracker runs this, Vulkan must. */
@@ -1584,6 +1604,20 @@ emit_fragment_store(compiler_context *ctx, unsigned src, unsigned src_z,
 }
 
 static void
+emit_shared_base_ptr(compiler_context *ctx, nir_intrinsic_instr *instr)
+{
+   unsigned reg = nir_def_index(&instr->def);
+   midgard_instruction ins = m_ldst_mov(reg, 0);
+   ins.mask = mask_of(2);
+   ins.swizzle[0][0] = COMPONENT_Z;
+   ins.swizzle[0][1] = COMPONENT_W;
+   ins.swizzle[0][2] = COMPONENT_Z;
+   ins.swizzle[0][3] = COMPONENT_W;
+   ins.load_store.arg_reg = REGISTER_LDST_LOCAL_STORAGE_PTR;
+   emit_mir_instruction(ctx, &ins);
+}
+
+static void
 emit_compute_builtin(compiler_context *ctx, nir_intrinsic_instr *instr)
 {
    unsigned reg = nir_def_index(&instr->def);
@@ -2042,6 +2076,10 @@ emit_intrinsic(compiler_context *ctx, nir_intrinsic_instr *instr)
       emit_special(ctx, instr, 97);
       break;
 
+   case nir_intrinsic_load_shared_base_ptr:
+      emit_shared_base_ptr(ctx, instr);
+      break;
+
    case nir_intrinsic_barrier:
       if (nir_intrinsic_execution_scope(instr) != SCOPE_NONE) {
          schedule_barrier(ctx);
@@ -2091,6 +2129,8 @@ midgard_tex_format(enum glsl_sampler_dim dim)
    case GLSL_SAMPLER_DIM_MS:
    case GLSL_SAMPLER_DIM_EXTERNAL:
    case GLSL_SAMPLER_DIM_RECT:
+   case GLSL_SAMPLER_DIM_SUBPASS:
+   case GLSL_SAMPLER_DIM_SUBPASS_MS:
       return 2;
 
    case GLSL_SAMPLER_DIM_3D:
@@ -2327,6 +2367,29 @@ emit_texop_native(compiler_context *ctx, nir_tex_instr *instr,
       for (int i = 0; i < 4; ++i)
          ins.swizzle[0][i] = COMPONENT_X;
 
+   const int tex_off = nir_tex_instr_src_index(instr, nir_tex_src_texture_offset);
+   const int samp_off = nir_tex_instr_need_sampler(instr)
+                           ? nir_tex_instr_src_index(instr, nir_tex_src_sampler_offset)
+                           : -1;
+   if (tex_off >= 0 || samp_off >= 0) {
+      ins.src[0] = make_compiler_temp_reg(ctx);
+      ins.src_types[0] = nir_type_uint32;
+      const int offs[2] = {tex_off, samp_off};
+      for (unsigned k = 0; k < 2; ++k) {
+         if (offs[k] < 0)
+            continue;
+         unsigned index = nir_src_index(ctx, &instr->src[offs[k]].src);
+         emit_explicit_constant(ctx, index);
+         midgard_instruction mov = v_mov(index, ins.src[0]);
+         mov.mask = 1 << k;
+         for (unsigned c = 0; c < MIR_VEC_COMPONENTS; ++c)
+            mov.swizzle[1][c] = COMPONENT_X;
+         emit_mir_instruction(ctx, &mov);
+      }
+      ins.texture.texture_register = tex_off >= 0;
+      ins.texture.sampler_register = samp_off >= 0;
+   }
+
    for (unsigned i = 0; i < instr->num_srcs; ++i) {
       int index = nir_src_index(ctx, &instr->src[i].src);
       unsigned sz = nir_src_bit_size(instr->src[i].src);
@@ -2373,6 +2436,11 @@ emit_texop_native(compiler_context *ctx, nir_tex_instr *instr,
       case nir_tex_src_comparator:
       case nir_tex_src_ms_index:
          /* Nothing to do, handled in set_tex_coord() */
+         break;
+
+      case nir_tex_src_texture_offset:
+      case nir_tex_src_sampler_offset:
+         /* Handled above, in src[0]. */
          break;
 
       default: {

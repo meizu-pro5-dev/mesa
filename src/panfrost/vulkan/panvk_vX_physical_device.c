@@ -673,7 +673,10 @@ panvk_per_arch(get_physical_device_properties)(
    float pointSizeRangeMax;
 
    /* On v13+, point size handling changed entirely */
-   if (PAN_ARCH >= 13) {
+   if (PAN_ARCH == 5) {
+      pointSizeRangeMin = 1.0;
+      pointSizeRangeMax = 1.0;
+   } else if (PAN_ARCH >= 13) {
       pointSizeRangeMin = 1.0;
       pointSizeRangeMax = 1024.0;
    } else {
@@ -874,9 +877,9 @@ panvk_per_arch(get_physical_device_properties)(
       .maxCombinedClipAndCullDistances = 0,
       .discreteQueuePriorities = 2,
       .pointSizeRange = {pointSizeRangeMin, pointSizeRangeMax},
-      .lineWidthRange = {0.0, 7.9921875},
-      .pointSizeGranularity = (1.0 / 16.0),
-      .lineWidthGranularity = (1.0 / 128.0),
+      .lineWidthRange = {PAN_ARCH == 5 ? 1.0 : 0.0, PAN_ARCH == 5 ? 1.0 : 7.9921875},
+      .pointSizeGranularity = PAN_ARCH == 5 ? 0.0 : (1.0 / 16.0),
+      .lineWidthGranularity = PAN_ARCH == 5 ? 0.0 : (1.0 / 128.0),
       .strictLines = true,
       .standardSampleLocations = true,
       .optimalBufferCopyOffsetAlignment = 64,
