@@ -376,6 +376,12 @@ midgard_preprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
    NIR_PASS(_, nir, nir_split_var_copies);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   /* SPIR-V can retain dynamically indexed private arrays. Midgard cannot
+    * consume derefs: use scratch for large arrays and selects for small ones. */
+   NIR_PASS(_, nir, nir_lower_vars_to_scratch, 256,
+            glsl_get_natural_size_align_bytes, glsl_get_natural_size_align_bytes);
+   NIR_PASS(_, nir, nir_lower_indirect_derefs_to_if_else_trees,
+            nir_var_function_temp, ~0);
    NIR_PASS(_, nir, nir_lower_var_copies);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
 }
@@ -465,6 +471,10 @@ midgard_postprocess_nir(nir_shader *nir, UNUSED unsigned gpu_id)
    NIR_PASS(_, nir, nir_lower_frexp);
    NIR_PASS(_, nir, midgard_nir_lower_global_load);
 
+   NIR_PASS(_, nir, nir_lower_int64);
+   /* bit_count and bitfield_reverse: GL state tracker runs this, Vulkan must. */
+   NIR_PASS(_, nir, nir_lower_alu);
+
    nir_lower_idiv_options idiv_options = {
       .allow_fp16 = true,
    };
@@ -524,6 +534,7 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_ac
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
       NIR_PASS(progress, nir, nir_opt_algebraic);
+      NIR_PASS(progress, nir, nir_lower_int64);
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_undef);
       NIR_PASS(progress, nir, nir_lower_undef_to_zero);
@@ -1342,6 +1353,7 @@ emit_atomic(compiler_context *ctx, nir_intrinsic_instr *instr)
 
          ins.src[1] = nir_src_index(ctx, src_offset);
          ins.src_types[1] = nir_type_uint64;
+         ins.load_store.bitsize_toggle = true;
       }
    } else
       mir_set_offset(ctx, &ins, src_offset,
@@ -1472,12 +1484,14 @@ emit_image_op(compiler_context *ctx, nir_intrinsic_instr *instr)
 
 static void
 emit_attr_read(compiler_context *ctx, unsigned dest, unsigned offset,
-               unsigned nr_comp, nir_alu_type t)
+               unsigned nr_comp, unsigned component, nir_alu_type t)
 {
    midgard_instruction ins = m_ld_attr_32(dest, PACK_LDST_ATTRIB_OFS(offset));
    ins.load_store.arg_reg = REGISTER_LDST_ZERO;
    ins.load_store.index_reg = REGISTER_LDST_ZERO;
    ins.mask = mask_of(nr_comp);
+   for (unsigned i = 0; i < ARRAY_SIZE(ins.swizzle[0]); ++i)
+      ins.swizzle[0][i] = MIN2(i + component, COMPONENT_W);
 
    /* Use the type appropriate load */
    switch (t) {
@@ -1597,7 +1611,7 @@ static void
 emit_vertex_builtin(compiler_context *ctx, nir_intrinsic_instr *instr)
 {
    unsigned reg = nir_def_index(&instr->def);
-   emit_attr_read(ctx, reg, vertex_builtin_arg(instr->intrinsic), 1,
+   emit_attr_read(ctx, reg, vertex_builtin_arg(instr->intrinsic), 1, 0,
                   nir_type_int);
 }
 
@@ -1760,7 +1774,7 @@ emit_intrinsic(compiler_context *ctx, nir_intrinsic_instr *instr)
          emit_varying_read(ctx, reg, offset, nr_comp, component,
                            indirect_offset, t | instr->def.bit_size, is_flat);
       } else if (ctx->stage == MESA_SHADER_VERTEX) {
-         emit_attr_read(ctx, reg, offset, nr_comp, t);
+         emit_attr_read(ctx, reg, offset, nr_comp, component, t);
       } else {
          UNREACHABLE("Unknown load");
       }
@@ -3054,6 +3068,30 @@ midgard_compile_shader_nir(nir_shader *nir,
 
    /* Optimisation passes */
    optimise_nir(nir, ctx->quirks, inputs->is_blend, !inputs->no_fp16_accum);
+
+   /* Preserve typed color payloads for API blend/type-conversion shaders. */
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && !inputs->is_blend) {
+      nir_foreach_function_impl(impl, nir) {
+         nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+               if (instr->type != nir_instr_type_intrinsic) continue;
+               nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+               bool combined = intr->intrinsic == nir_intrinsic_store_combined_output_pan;
+               if (intr->intrinsic != nir_intrinsic_store_output && !combined) continue;
+               if (combined && !(nir_intrinsic_component(intr) & MIR_WRITEOUT_C)) continue;
+               nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+               if (sem.location < FRAG_RESULT_DATA0 || sem.location >= FRAG_RESULT_DATA0 + 8) continue;
+               unsigned rt = sem.location - FRAG_RESULT_DATA0;
+               if (sem.dual_source_blend_index)
+                  info->midgard.color_src1_type = nir_intrinsic_src_type(intr);
+               else
+                  info->midgard.color_types[rt] = nir_intrinsic_src_type(intr);
+               if (combined && (nir_intrinsic_component(intr) & MIR_WRITEOUT_2))
+                  info->midgard.color_src1_type = nir_intrinsic_dest_type(intr);
+            }
+         }
+      }
+   }
 
    bool skip_internal = nir->info.internal;
    skip_internal &= !(midgard_debug & MIDGARD_DBG_INTERNAL);

@@ -340,6 +340,8 @@ struct bifrost_shader_info {
 
 struct midgard_shader_info {
    unsigned first_tag;
+   nir_alu_type color_types[8];
+   nir_alu_type color_src1_type;
    union {
       struct {
          bool reads_raw_vertex_id;

@@ -18,6 +18,13 @@ algebraic = [
    # Midgard scales fsin/fcos arguments by pi.
    (('fsin', a), ('fsin_mdg', ('fdiv', a, math.pi))),
    (('fcos', a), ('fcos_mdg', ('fdiv', a, math.pi))),
+
+   # 64-bit pointer pack/unpack round-trips (needed by Vulkan BDA and meta shaders)
+   (('pack_64_2x32', a), ('ior', ('u2u64', 'a.x'), ('ishl', ('u2u64', 'a.y'), 32))),
+   (('pack_64_2x32_split', a, b), ('ior', ('u2u64', a), ('ishl', ('u2u64', b), 32))),
+   (('unpack_64_2x32', a), ('vec2', ('u2u32', a), ('u2u32', ('ushr', a, 32)))),
+   (('unpack_64_2x32_split_x', a), ('u2u32', a)),
+   (('unpack_64_2x32_split_y', a), ('u2u32', ('ushr', a, 32))),
 ]
 
 algebraic_late = [
