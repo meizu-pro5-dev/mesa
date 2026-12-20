@@ -67,7 +67,8 @@ pan_preprocess_nir(nir_shader *nir, unsigned gpu_id)
 void
 pan_optimize_nir(nir_shader *nir, unsigned gpu_id)
 {
-   assert(pan_arch(gpu_id) >= 6);
+   if (pan_arch(gpu_id) <= 5)
+      return;
    bifrost_optimize_nir(nir, gpu_id);
 }
 

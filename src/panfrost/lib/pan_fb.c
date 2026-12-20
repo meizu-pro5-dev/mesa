@@ -785,8 +785,33 @@ GENX(pan_emit_fb_desc)(const struct pan_fb_desc_info *info, void *out)
    }
 
 #if PAN_ARCH <= 5
-   /* TODO: Midgard tiler */
-   assert(info->tiler_ctx == NULL);
+   if (info->tiler_ctx) {
+      const struct pan_tiler_context *tiler_ctx = info->tiler_ctx;
+      bool hierarchy = !tiler_ctx->midgard.no_hierarchical_tiling;
+      assert(tiler_ctx->midgard.polygon_list);
+      pan_section_pack(&fbd, FRAMEBUFFER, TILER, cfg) {
+         unsigned header_size;
+         if (tiler_ctx->midgard.disable) {
+            cfg.hierarchy_mask =
+               hierarchy ? MALI_MIDGARD_TILER_DISABLED : MALI_MIDGARD_TILER_USER;
+            header_size = MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE;
+            cfg.polygon_list_size = header_size + (hierarchy ? 0 : 4);
+            cfg.heap_start = tiler_ctx->midgard.polygon_list;
+            cfg.heap_end = tiler_ctx->midgard.polygon_list;
+         } else {
+            cfg.hierarchy_mask = pan_choose_hierarchy_mask(
+               fb->width_px, fb->height_px, tiler_ctx->midgard.vertex_count, hierarchy);
+            header_size = pan_tiler_header_size(fb->width_px, fb->height_px,
+                                                cfg.hierarchy_mask, hierarchy);
+            cfg.polygon_list_size = pan_tiler_full_size(
+               fb->width_px, fb->height_px, cfg.hierarchy_mask, hierarchy);
+            cfg.heap_start = tiler_ctx->midgard.heap.start;
+            cfg.heap_end = cfg.heap_start + tiler_ctx->midgard.heap.size;
+         }
+         cfg.polygon_list = tiler_ctx->midgard.polygon_list;
+         cfg.polygon_list_body = cfg.polygon_list + header_size;
+      }
+   }
 
    /* All weights set to 0, nothing to do here */
    pan_section_pack(&fbd, FRAMEBUFFER, TILER_WEIGHTS, w);

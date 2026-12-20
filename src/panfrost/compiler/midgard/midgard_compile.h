@@ -79,8 +79,7 @@ static const nir_shader_compiler_options midgard_nir_options = {
    .lower_pack_64_2x32_split = true,
    .lower_unpack_64_2x32_split = true,
    .lower_int64_options = nir_lower_imul_2x32_64 | nir_lower_icmp64 |
-                          nir_lower_divmod64 | nir_lower_imul64 |
-                          nir_lower_shift64,
+                          nir_lower_divmod64,
 
    .lower_doubles_options = nir_lower_dmod,
 

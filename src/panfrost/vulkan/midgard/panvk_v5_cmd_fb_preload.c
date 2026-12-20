@@ -122,15 +122,17 @@ get_preload_shader(struct panvk_device *dev, const struct preload_key *key,
 }
 
 static VkResult
-emit_preload(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
-             const struct pan_fb_load *load, uint32_t mask, bool zs)
+emit_preload_rect(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
+                  const struct pan_fb_load *load, uint32_t mask, bool zs,
+                  const struct pan_fb_bbox *scissor)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
+   const bool has_border = pan_fb_has_partial_tiles(fb);
    bool preload_z = zs && (load->z.in_bounds_load == PAN_FB_LOAD_IMAGE ||
-                           load->z.border_load == PAN_FB_LOAD_IMAGE);
+                           (has_border && load->z.border_load == PAN_FB_LOAD_IMAGE));
    bool preload_s = zs && (load->s.in_bounds_load == PAN_FB_LOAD_IMAGE ||
-                           load->s.border_load == PAN_FB_LOAD_IMAGE);
+                           (has_border && load->s.border_load == PAN_FB_LOAD_IMAGE));
 
    struct preload_key key = {
       .type = PANVK_META_OBJECT_KEY_V5_FB_PRELOAD_SHADER,
@@ -257,10 +259,10 @@ emit_preload(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
       cfg.magnify_nearest = true;
    }
    pan_cast_and_pack(viewport.cpu, VIEWPORT, cfg) {
-      cfg.scissor_minimum_x = fb->tiling_area_px.min_x;
-      cfg.scissor_minimum_y = fb->tiling_area_px.min_y;
-      cfg.scissor_maximum_x = fb->tiling_area_px.max_x;
-      cfg.scissor_maximum_y = fb->tiling_area_px.max_y;
+      cfg.scissor_minimum_x = scissor->min_x;
+      cfg.scissor_minimum_y = scissor->min_y;
+      cfg.scissor_maximum_x = scissor->max_x;
+      cfg.scissor_maximum_y = scissor->max_y;
    }
    pan_cast_and_pack(rsd.cpu, RENDERER_STATE, cfg) {
       pan_shader_prepare_rsd(&shader->info,
@@ -349,6 +351,34 @@ emit_preload(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
    return VK_SUCCESS;
 }
 
+static VkResult
+emit_preload_border_strips(struct panvk_cmd_buffer *cmdbuf,
+                           const struct pan_fb_layout *fb,
+                           const struct pan_fb_load *load,
+                           uint32_t mask, bool is_zs)
+{
+   const struct pan_fb_bbox t = fb->tiling_area_px;
+   const struct pan_fb_bbox r = fb->render_area_px;
+   struct pan_fb_bbox strips[4];
+   unsigned n = 0;
+
+   if (r.min_y > t.min_y)
+      strips[n++] = (struct pan_fb_bbox){ t.min_x, t.min_y, t.max_x, r.min_y - 1 };
+   if (r.max_y < t.max_y)
+      strips[n++] = (struct pan_fb_bbox){ t.min_x, r.max_y + 1, t.max_x, t.max_y };
+   if (r.min_x > t.min_x)
+      strips[n++] = (struct pan_fb_bbox){ t.min_x, r.min_y, r.min_x - 1, r.max_y };
+   if (r.max_x < t.max_x)
+      strips[n++] = (struct pan_fb_bbox){ r.max_x + 1, r.min_y, t.max_x, r.max_y };
+
+   for (unsigned i = 0; i < n; i++) {
+      VkResult res = emit_preload_rect(cmdbuf, fb, load, mask, is_zs, &strips[i]);
+      if (res != VK_SUCCESS)
+         return res;
+   }
+   return VK_SUCCESS;
+}
+
 VkResult
 panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
                                const struct pan_fb_layout *fb,
@@ -360,20 +390,26 @@ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
    if (!load)
       return VK_SUCCESS;
 
-   uint32_t mask = 0;
+   const bool has_border = pan_fb_has_partial_tiles(fb);
+   uint32_t full_mask = 0;
+   uint32_t border_mask = 0;
    for (unsigned rt = 0; rt < fb->rt_count; rt++) {
-      if ((load->rts[rt].in_bounds_load == PAN_FB_LOAD_IMAGE ||
-           load->rts[rt].border_load == PAN_FB_LOAD_IMAGE) &&
-          load->rts[rt].iview)
-         mask |= BITFIELD_BIT(rt);
+      if (!load->rts[rt].iview)
+         continue;
+      if (load->rts[rt].in_bounds_load == PAN_FB_LOAD_IMAGE)
+         full_mask |= BITFIELD_BIT(rt);
+      else if (has_border && load->rts[rt].border_load == PAN_FB_LOAD_IMAGE)
+         border_mask |= BITFIELD_BIT(rt);
    }
-   bool zs = ((load->z.in_bounds_load == PAN_FB_LOAD_IMAGE ||
-               load->z.border_load == PAN_FB_LOAD_IMAGE) && load->z.iview) ||
-             ((load->s.in_bounds_load == PAN_FB_LOAD_IMAGE ||
-               load->s.border_load == PAN_FB_LOAD_IMAGE) &&
-              (load->s.iview || load->z.iview));
+   bool zs_full = (load->z.in_bounds_load == PAN_FB_LOAD_IMAGE && load->z.iview) ||
+                  (load->s.in_bounds_load == PAN_FB_LOAD_IMAGE &&
+                   (load->s.iview || load->z.iview));
+   bool zs_border = has_border && !zs_full &&
+                    ((load->z.border_load == PAN_FB_LOAD_IMAGE && load->z.iview) ||
+                     (load->s.border_load == PAN_FB_LOAD_IMAGE &&
+                      (load->s.iview || load->z.iview)));
 
-   if (!mask && !zs)
+   if (!full_mask && !border_mask && !zs_full && !zs_border)
       return VK_SUCCESS;
 
    VkResult result = panvk_v5_cmd_alloc_tls_desc(cmdbuf, true);
@@ -382,10 +418,25 @@ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
 
    /* Injection prepends jobs: insert color first so depth/stencil executes
     * before color and both execute before application tiler jobs. */
-   if (mask) {
-      result = emit_preload(cmdbuf, fb, load, mask, false);
+   if (full_mask) {
+      result = emit_preload_rect(cmdbuf, fb, load, full_mask, false, &fb->tiling_area_px);
       if (result != VK_SUCCESS)
          return result;
    }
-   return zs ? emit_preload(cmdbuf, fb, load, 0, true) : VK_SUCCESS;
+   if (border_mask) {
+      result = emit_preload_border_strips(cmdbuf, fb, load, border_mask, false);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   if (zs_full) {
+      result = emit_preload_rect(cmdbuf, fb, load, 0, true, &fb->tiling_area_px);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   if (zs_border) {
+      result = emit_preload_border_strips(cmdbuf, fb, load, 0, true);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+   return VK_SUCCESS;
 }

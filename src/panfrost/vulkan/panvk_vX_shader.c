@@ -1028,10 +1028,12 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       shader->asm_str = asm_str;
    }
 
+#if PAN_ARCH >= 6
    /* We need to update info.push.count because it's used to initialize the
     * RSD in pan_shader_prepare_rsd().
     */
    shader->info.push.count = shader->fau.total_count * 2;
+#endif
 
 #if PAN_ARCH < 9
    /* Patch the descriptor count */
@@ -1467,11 +1469,13 @@ panvk_compile_shader(struct panvk_device *dev,
       nir_assign_io_var_locations(nir, nir_var_shader_out);
       panvk_lower_nir_io(nir);
 
+#if PAN_ARCH >= 6
       /* Lower FS outputs now so that we can lower load_blend_descriptor_pan
        * to a driver-provided FAU instead of using the blend descriptors
        * uploaded by the hardware.  See panvk_vX_blend.c for details.
        */
       NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false);
+#endif
 
       variant->own_bin = true;
 
