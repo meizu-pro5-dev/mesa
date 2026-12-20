@@ -381,6 +381,76 @@ panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
    };
 }
 
+#if PAN_ARCH == 5
+static bool
+panvk_v5_lower_subgroup_size_1_instr(nir_builder *b, nir_intrinsic_instr *intr,
+                                     UNUSED void *data)
+{
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *rep = NULL;
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      rep = nir_imm_int(b, 1);
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      rep = nir_imm_int(b, 0);
+      break;
+   case nir_intrinsic_elect:
+      rep = nir_imm_true(b);
+      break;
+   case nir_intrinsic_load_subgroup_id:
+      rep = b->shader->info.stage == MESA_SHADER_COMPUTE
+               ? nir_load_local_invocation_index(b)
+               : nir_imm_int(b, 0);
+      break;
+   case nir_intrinsic_load_num_subgroups:
+      if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
+         nir_def *wg = nir_load_workgroup_size(b);
+         rep = nir_imul(b, nir_imul(b, nir_channel(b, wg, 0),
+                                       nir_channel(b, wg, 1)),
+                           nir_channel(b, wg, 2));
+      } else {
+         rep = nir_imm_int(b, 1);
+      }
+      break;
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+   case nir_intrinsic_load_subgroup_ge_mask: {
+      nir_def *comps[4];
+      comps[0] = nir_imm_intN_t(b, 1, intr->def.bit_size);
+      for (unsigned i = 1; i < intr->def.num_components; i++)
+         comps[i] = nir_imm_intN_t(b, 0, intr->def.bit_size);
+      rep = nir_vec(b, comps, intr->def.num_components);
+      break;
+   }
+   case nir_intrinsic_load_subgroup_lt_mask:
+   case nir_intrinsic_load_subgroup_gt_mask:
+      rep = nir_imm_zero(b, intr->def.num_components, intr->def.bit_size);
+      break;
+   case nir_intrinsic_barrier: {
+      mesa_scope exec = nir_intrinsic_execution_scope(intr);
+      mesa_scope mem = nir_intrinsic_memory_scope(intr);
+      if (exec == SCOPE_SUBGROUP && mem <= SCOPE_SUBGROUP) {
+         nir_instr_remove(&intr->instr);
+         return true;
+      }
+      if (exec == SCOPE_SUBGROUP) {
+         nir_intrinsic_set_execution_scope(intr, SCOPE_NONE);
+         return true;
+      }
+      return false;
+   }
+   default:
+      return false;
+   }
+   if (rep) {
+      nir_def_replace(&intr->def, rep);
+      return true;
+   }
+   return false;
+}
+#endif
+
 static void
 panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      nir_shader *nir,
@@ -444,6 +514,11 @@ panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
    NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &mdg_sysvals);
 #endif
    NIR_PASS(_, nir, nir_lower_system_values);
+#if PAN_ARCH == 5
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass,
+            panvk_v5_lower_subgroup_size_1_instr,
+            nir_metadata_control_flow, NULL);
+#endif
 
    nir_lower_compute_system_values_options options = {
       .has_base_workgroup_id = true,

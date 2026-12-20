@@ -78,7 +78,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_maintenance1 = true,
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
-      .KHR_maintenance4 = has_vk1_1,
+      .KHR_maintenance4 = has_vk1_1 || PAN_ARCH == 5,
       .KHR_maintenance5 = has_vk1_1,
       .KHR_maintenance6 = has_vk1_1,
       .KHR_maintenance7 = has_vk1_1,
@@ -110,7 +110,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_shader_subgroup_rotate = PAN_ARCH >= 6,
       .KHR_shader_subgroup_uniform_control_flow = has_vk1_1,
       .KHR_shader_terminate_invocation = true,
-      .KHR_spirv_1_4 = PAN_ARCH >= 10,
+      .KHR_spirv_1_4 = PAN_ARCH == 5 || PAN_ARCH >= 10,
       .KHR_storage_buffer_storage_class = true,
 #ifdef PANVK_USE_WSI_PLATFORM
       .KHR_present_id = true,
@@ -192,7 +192,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_shader_stencil_export = true,
       .EXT_shader_subgroup_ballot = PAN_ARCH >= 6,
       .EXT_shader_subgroup_vote = PAN_ARCH >= 6,
-      .EXT_subgroup_size_control = has_vk1_1,
+      .EXT_subgroup_size_control = has_vk1_1 || PAN_ARCH == 5,
       .EXT_texel_buffer_alignment = true,
       .EXT_astc_decode_mode = PAN_ARCH >= 9,
       .EXT_texture_compression_astc_hdr = true,
@@ -382,7 +382,7 @@ panvk_per_arch(get_physical_device_features)(
       .scalarBlockLayout = true,
       .imagelessFramebuffer = true,
       .uniformBufferStandardLayout = true,
-      .shaderSubgroupExtendedTypes = true,
+      .shaderSubgroupExtendedTypes = PAN_ARCH >= 6,
       .separateDepthStencilLayouts = true,
       .hostQueryReset = true,
       .timelineSemaphore = true,
@@ -396,15 +396,15 @@ panvk_per_arch(get_physical_device_features)(
       .vulkanMemoryModelAvailabilityVisibilityChains = true,
       .shaderOutputViewportIndex = false,
       .shaderOutputLayer = false,
-      .subgroupBroadcastDynamicId = true,
+      .subgroupBroadcastDynamicId = PAN_ARCH >= 6,
 
       /* Vulkan 1.3 */
       .robustImageAccess = true,
       .inlineUniformBlock = true,
-      .descriptorBindingInlineUniformBlockUpdateAfterBind = true,
+      .descriptorBindingInlineUniformBlockUpdateAfterBind = PAN_ARCH >= 9,
       .pipelineCreationCacheControl = true,
       .privateData = true,
-      .shaderDemoteToHelperInvocation = true,
+      .shaderDemoteToHelperInvocation = PAN_ARCH >= 6,
       .shaderTerminateInvocation = true,
       .subgroupSizeControl = true,
       .computeFullSubgroups = true,
@@ -421,8 +421,8 @@ panvk_per_arch(get_physical_device_features)(
 
       /* Vulkan 1.4 */
       .globalPriorityQuery = true,
-      .shaderSubgroupRotate = true,
-      .shaderSubgroupRotateClustered = true,
+      .shaderSubgroupRotate = PAN_ARCH >= 6,
+      .shaderSubgroupRotateClustered = PAN_ARCH >= 6,
       .shaderFloatControls2 = true,
       .shaderExpectAssume = true,
       .rectangularLines = true,
@@ -535,16 +535,16 @@ panvk_per_arch(get_physical_device_features)(
       .shaderDeviceClock = device->kmod.dev->props.timestamp_device_coherent,
 
       /* VK_KHR_shader_quad_control */
-      .shaderQuadControl = true,
+      .shaderQuadControl = PAN_ARCH >= 10,
 
       /* VK_KHR_shader_relaxed_extended_instruction */
       .shaderRelaxedExtendedInstruction = true,
 
       /* VK_KHR_shader_maximal_reconvergence */
-      .shaderMaximalReconvergence = true,
+      .shaderMaximalReconvergence = PAN_ARCH >= 10,
 
       /* VK_KHR_shader_subgroup_uniform_control_flow */
-      .shaderSubgroupUniformControlFlow = true,
+      .shaderSubgroupUniformControlFlow = PAN_ARCH >= 10,
 
       /* VK_EXT_shader_module_identifier */
       .shaderModuleIdentifier = true,
@@ -634,7 +634,7 @@ get_api_version()
       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
    if (PAN_ARCH == 5)
-      return VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION);
+      return VK_MAKE_API_VERSION(0, 1, 3, VK_HEADER_VERSION);
 
    return VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION);
 }
@@ -1021,11 +1021,11 @@ panvk_per_arch(get_physical_device_properties)(
       .maxPerStageDescriptorInlineUniformBlocks =
          MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
       .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks =
-         MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
+         PAN_ARCH >= 9 ? MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS : 0,
       .maxDescriptorSetInlineUniformBlocks =
          MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks =
-         MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS,
+         PAN_ARCH >= 9 ? MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS : 0,
       .maxInlineUniformTotalSize =
          MAX_INLINE_UNIFORM_BLOCK_DESCRIPTORS * MAX_INLINE_UNIFORM_BLOCK_SIZE,
       .integerDotProduct8BitUnsignedAccelerated = false,
@@ -1220,7 +1220,7 @@ panvk_per_arch(get_physical_device_properties)(
       VK_IMAGE_LAYOUT_ZERO_INITIALIZED_EXT,
 
       /* Only if vk1.1+ is supported */
-#if PAN_ARCH >= 10
+#if PAN_ARCH == 5 || PAN_ARCH >= 10
       /*  Vulkan 1.1 */
       VK_IMAGE_LAYOUT_DEPTH_READ_ONLY_STENCIL_ATTACHMENT_OPTIMAL,
       VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_STENCIL_READ_ONLY_OPTIMAL,
