@@ -906,10 +906,13 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
 
    pan_postprocess_nir(nir, input.gpu_id);
 
+#if PAN_ARCH >= 6
    if (nir->info.stage == MESA_SHADER_VERTEX)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_lower_load_vs_input,
                nir_metadata_control_flow, NULL);
-   else if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   else
+#endif
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, panvk_lower_load_fs_input,
                nir_metadata_control_flow, NULL);
 
@@ -1440,6 +1443,12 @@ panvk_compile_shader(struct panvk_device *dev,
       /* We need to lower input attachments before we lower descriptors */
       NIR_PASS(_, nir, panvk_per_arch(nir_lower_input_attachment_loads),
                state, &variant->fs.input_attachment_read);
+#if PAN_ARCH == 5
+      const struct nir_lower_sysvals_to_varyings_options mdg_ia_sysvals = {
+         .frag_coord = true,
+      };
+      NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &mdg_ia_sysvals);
+#endif
 
       /* Lower input intrinsics for fragment shaders early to get the max
        * number of varying loads, as this number is required during descriptor

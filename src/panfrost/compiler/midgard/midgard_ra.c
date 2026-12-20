@@ -1700,7 +1700,7 @@ mir_compute_interference(compiler_context *ctx, struct lcra_state *l)
          unsigned dest = ins->dest;
 
          if (dest < ctx->temp_count) {
-            unsigned mask = mir_bytemask(ins);
+            unsigned mask = (ins->type == TAG_TEXTURE_4) ? 0xFFFF : mir_bytemask(ins);
             for (unsigned i = 0; i < ctx->temp_count; ++i) {
                if (live[i])
                   lcra_add_node_interference(l, dest, mask, i, live[i]);
@@ -1784,6 +1784,8 @@ r22_classify_node(unsigned bits, unsigned active_bytes, bool allow_perm,
 {
    if (min_align >= 4 || active_bytes > 12)
       return R22_CLS_VEC4;
+   if (min_align == 3)
+      return R22_CLS_VEC2;
    if (allow_perm && bits == 16) {
       if (active_bytes <= 2) return R22_CLS_HALF1;
       if (active_bytes <= 4) return R22_CLS_HALF2;
@@ -1881,7 +1883,15 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
             continue;
 
          unsigned src_size = nir_alu_type_get_type_size(ins->src_types[s]);
-         if (src_size == 16)
+         if (src_size == 8) {
+            min_alignment[node] = 4;
+            min_bound[node] = 16;
+            if (ins->dest < ctx->temp_count) {
+               min_alignment[ins->dest] = 4;
+               min_bound[ins->dest] = 16;
+               perm_ok[ins->dest] = false;
+            }
+         } else if (src_size == 16)
             min_bound[node] = MAX2(min_bound[node], 8);
 
          uint16_t rbm = mir_bytemask_of_read_components_index(ins, s);
@@ -1925,16 +1935,22 @@ build_ra_state(compiler_context *ctx, unsigned work_count, bool legacy)
       if (ins->is_pack)
          size = 32;
 
-      l->full_bytemask[dest] |= mir_bytemask(ins);
-
-      int comps1 = util_logbase2(ins->mask);
-      int bytes = (comps1 + 1) * (size / 8);
-      found_class[dest] = MAX2(found_class[dest], (unsigned)bytes);
+      if (ins->type == TAG_TEXTURE_4) {
+         l->full_bytemask[dest] = 0xFFFF;
+         found_class[dest] = 16;
+         min_bound[dest] = 16;
+         min_alignment[dest] = MAX2(min_alignment[dest], 4);
+      } else {
+         l->full_bytemask[dest] |= mir_bytemask(ins);
+         int comps1 = util_logbase2(ins->mask);
+         int bytes = (comps1 + 1) * (size / 8);
+         found_class[dest] = MAX2(found_class[dest], (unsigned)bytes);
+      }
 
       min_alignment[dest] =
          MAX2(min_alignment[dest], (size == 16) ? 1 :
                                    (size == 32) ? 2 :
-                                   (size == 64) ? 3 : 3);
+                                   (size == 64) ? 3 : 4);
 
       if (size == 16 && min_alignment[dest] != 4)
          min_bound[dest] = 8;

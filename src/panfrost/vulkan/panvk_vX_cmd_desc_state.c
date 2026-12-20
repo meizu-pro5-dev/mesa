@@ -214,6 +214,8 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
       shader_desc_state->tables[i] = ptr.gpu;
 #if PAN_ARCH == 5
       shader_desc_state->table_hosts[i] = ptr.cpu;
+      if (i == PANVK_BIFROST_DESC_TABLE_UBO)
+         shader_desc_state->last_push_gpu = 0;
 #endif
 
       if (i == PANVK_BIFROST_DESC_TABLE_UBO)
@@ -483,3 +485,39 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
    else
       compute_state_set_dirty(cmdbuf, DESC_STATE);
 }
+
+#if PAN_ARCH == 5
+void
+panvk_v5_bind_push_ubo(struct panvk_cmd_buffer *cmdbuf,
+                       const struct panvk_shader_variant *shader,
+                       struct panvk_shader_desc_state *state,
+                       uint64_t push_gpu)
+{
+   if (!shader || !shader->info.ubo_count)
+      return;
+   struct mali_uniform_buffer_packed *ubos =
+      state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO];
+   if (!ubos)
+      return;
+   if (state->last_push_gpu != 0 && state->last_push_gpu != push_gpu) {
+      size_t tbl_bytes = shader->info.ubo_count * pan_size(UNIFORM_BUFFER);
+      struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
+         cmdbuf, desc, tbl_bytes, PANVK_DESCRIPTOR_SIZE);
+      if (ptr.gpu) {
+         if (shader->info.ubo_count > 1)
+            memcpy(ptr.cpu, ubos,
+                   (shader->info.ubo_count - 1) * pan_size(UNIFORM_BUFFER));
+         state->tables[PANVK_BIFROST_DESC_TABLE_UBO] = ptr.gpu;
+         state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO] = ptr.cpu;
+         ubos = ptr.cpu;
+      }
+   }
+   unsigned index = shader->info.ubo_count - 1;
+   unsigned bytes = MAX2(shader->fau.total_count * 8u, 16u);
+   pan_pack(&ubos[index], UNIFORM_BUFFER, cfg) {
+      cfg.pointer = push_gpu;
+      cfg.entries = DIV_ROUND_UP(bytes, 16u);
+   }
+   state->last_push_gpu = push_gpu;
+}
+#endif

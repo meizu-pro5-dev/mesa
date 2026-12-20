@@ -137,7 +137,7 @@ prepare_tex_descs(struct panvk_image_view *view)
 #endif
 
 #if PAN_ARCH == 5
-      .size = (pan_size(TEXTURE) + tex_payload_size) * plane_count,
+      .size = ALIGN_POT(pan_size(TEXTURE) + tex_payload_size, pan_alignment(TEXTURE)) * plane_count,
 #else
       .size = tex_payload_size * plane_count,
 #endif
@@ -183,10 +183,11 @@ prepare_tex_descs(struct panvk_image_view *view)
             pview.format = vk_format_to_pipe_format(plane_format);
 
 #if PAN_ARCH == 5
+            struct pan_ptr plane_start = ptr;
             uint64_t texture_gpu = ptr.gpu;
             void *header = ptr.cpu;
-            ptr = pan_ptr_offset(ptr, pan_size(TEXTURE));
-            GENX(pan_sampled_texture_emit)(&pview, header, &ptr);
+            struct pan_ptr payload_ptr = pan_ptr_offset(ptr, pan_size(TEXTURE));
+            GENX(pan_sampled_texture_emit)(&pview, header, &payload_ptr);
             const struct panvk_midgard_texture_desc mdg_desc = {
                .pointer = texture_gpu,
                .width = view->vk.extent.width,
@@ -199,10 +200,12 @@ prepare_tex_descs(struct panvk_image_view *view)
                .samples = view->pview.nr_samples,
             };
             memcpy(&view->descs.tex[plane], &mdg_desc, sizeof(mdg_desc));
+            ptr = pan_ptr_offset(plane_start,
+                                 ALIGN_POT(pan_size(TEXTURE) + tex_payload_size,
+                                           pan_alignment(TEXTURE)));
 #else
             GENX(pan_sampled_texture_emit)(&pview, &view->descs.tex[plane],
                                            &ptr);
-#endif
 #if PAN_ARCH >= 9
             if (has_storage) {
                GENX(pan_storage_texture_emit)(
@@ -210,8 +213,8 @@ prepare_tex_descs(struct panvk_image_view *view)
                storage_ptr = pan_ptr_offset(storage_ptr, tex_payload_size);
             }
 #endif
-
             ptr = pan_ptr_offset(ptr, tex_payload_size);
+#endif
          }
       } else {
 #if PAN_ARCH == 5

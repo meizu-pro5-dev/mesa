@@ -215,9 +215,15 @@ pan_pack_norm(nir_builder *b, nir_def *v, unsigned x, unsigned y, unsigned z,
    nir_def *clamped = pan_fsat(b, nir_pad_vec4(b, v), is_signed);
 
    nir_def *f = nir_fmul(b, clamped, scales);
-   nir_def *u8 = nir_f2u8(b, nir_fround_even(b, f));
-   nir_def *s = nir_ishl(b, u8, shifts);
-   nir_def *repl = nir_pack_32_4x8(b, s);
+   nir_def *i16 = is_signed ? nir_f2i16(b, nir_fround_even(b, f))
+                            : nir_f2u16(b, nir_fround_even(b, f));
+   nir_def *s = nir_iand_imm(b, nir_ishl(b, nir_u2u32(b, i16), shifts), 0xff);
+   nir_def *repl =
+      nir_ior(b,
+              nir_ior(b, nir_channel(b, s, 0),
+                      nir_ishl_imm(b, nir_channel(b, s, 1), 8)),
+              nir_ior(b, nir_ishl_imm(b, nir_channel(b, s, 2), 16),
+                      nir_ishl_imm(b, nir_channel(b, s, 3), 24)));
 
    return nir_replicate(b, repl, 4);
 }

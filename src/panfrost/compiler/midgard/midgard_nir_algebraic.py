@@ -10,6 +10,7 @@ import math
 a = 'a'
 b = 'b'
 c = 'c'
+d = 'd'
 
 algebraic = [
    # Allows us to schedule as a multiply by 2
@@ -38,10 +39,27 @@ algebraic = [
    (('insert_u8', 'a@32', 2), ('ishl', ('iand', a, 255), 16)),
    (('extract_u8', 'a@32', 3), ('iand', ('ushr', a, 24), 255)),
    (('insert_u8', 'a@32', 3), ('ishl', ('iand', a, 255), 24)),
+   (('pack_32_4x8', a),
+    ('ior',
+     ('ior', ('u2u32', ('u2u16', 'a.x')), ('ishl', ('u2u32', ('u2u16', 'a.y')), 8)),
+     ('ior', ('ishl', ('u2u32', ('u2u16', 'a.z')), 16), ('ishl', ('u2u32', ('u2u16', 'a.w')), 24)))),
+   (('pack_32_4x8_split', a, b, c, d),
+    ('ior',
+     ('ior', ('u2u32', ('u2u16', a)), ('ishl', ('u2u32', ('u2u16', b)), 8)),
+     ('ior', ('ishl', ('u2u32', ('u2u16', c)), 16), ('ishl', ('u2u32', ('u2u16', d)), 24)))),
 ]
 
 algebraic_late = [
     (('b2i64', a), ('u2u64', ('b2i32', a))),
+   (('pack_32_4x8', a),
+    ('ior',
+     ('ior', ('u2u32', ('u2u16', 'a.x')), ('ishl', ('u2u32', ('u2u16', 'a.y')), 8)),
+     ('ior', ('ishl', ('u2u32', ('u2u16', 'a.z')), 16), ('ishl', ('u2u32', ('u2u16', 'a.w')), 24)))),
+   (('pack_32_4x8_split', a, b, c, d),
+    ('ior',
+     ('ior', ('u2u32', ('u2u16', a)), ('ishl', ('u2u32', ('u2u16', b)), 8)),
+     ('ior', ('ishl', ('u2u32', ('u2u16', c)), 16), ('ishl', ('u2u32', ('u2u16', d)), 24)))),
+
 
     # Likewise we want fsub lowered but not isub
     (('fsub', a, b), ('fadd', a, ('fneg', b))),

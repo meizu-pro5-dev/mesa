@@ -894,6 +894,15 @@ panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
    maxx = CLAMP(maxx, 0, UINT16_MAX);
    miny = CLAMP(miny, 0, UINT16_MAX);
    maxy = CLAMP(maxy, 0, UINT16_MAX);
+#if PAN_ARCH == 5
+   const struct pan_fb_layout *fb = &cmdbuf->state.gfx.render.fb.layout;
+   if (fb->width_px && fb->height_px) {
+      maxx = MIN2(maxx, (int)fb->width_px - 1);
+      maxy = MIN2(maxy, (int)fb->height_px - 1);
+      minx = MIN2(minx, maxx);
+      miny = MIN2(miny, maxy);
+   }
+#endif
 
    pan_pack(vpd, VIEWPORT, cfg) {
       cfg.scissor_minimum_x = minx;
@@ -956,10 +965,10 @@ panvk_emit_vertex_dcd(struct panvk_cmd_buffer *cmdbuf,
             draw->info.instance.count > 1 ? draw->padded_vertex_count : 1;
       }
 
-      cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
 #if PAN_ARCH == 5
-      panvk_midgard_bind_push_ubo(vs, vs_desc_state, cmdbuf->state.gfx.vs.push_uniforms);
+      panvk_v5_bind_push_ubo(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc, cmdbuf->state.gfx.vs.push_uniforms);
 #endif
+      cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
       cfg.push_uniforms = cmdbuf->state.gfx.vs.push_uniforms;
       cfg.textures = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
       cfg.samplers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
@@ -1178,15 +1187,15 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
             pan_padded_vertex_count(primitives_per_instance);
       }
 
-      cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
 #if PAN_ARCH == 5
       if (cmdbuf->state.gfx.fs.shader) {
          const struct panvk_shader_variant *fs_var =
             panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
-         panvk_midgard_bind_push_ubo(fs_var, fs_desc_state,
-                                     cmdbuf->state.gfx.fs.push_uniforms);
+         panvk_v5_bind_push_ubo(cmdbuf, fs_var, &cmdbuf->state.gfx.fs.desc,
+                                cmdbuf->state.gfx.fs.push_uniforms);
       }
 #endif
+      cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
       cfg.push_uniforms = cmdbuf->state.gfx.fs.push_uniforms;
       cfg.textures = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
       cfg.samplers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
@@ -1473,7 +1482,10 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          return result;
    }
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS)) {
+   bool vs_desc_dirty = gfx_state_dirty(cmdbuf, DESC_STATE) ||
+                        gfx_state_dirty(cmdbuf, VS) ||
+                        (PAN_ARCH == 5 && gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS));
+   if (vs_desc_dirty) {
       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
          cmdbuf, desc_state, vs, vs_desc_state);
       if (result != VK_SUCCESS)
@@ -1482,7 +1494,8 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    /* No need to setup the FS desc tables if the FS is not executed. */
    if (fs &&
-       (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, FS))) {
+       (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, FS) ||
+        (PAN_ARCH == 5 && gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS)))) {
       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
          cmdbuf, desc_state, fs, fs_desc_state);
       if (result != VK_SUCCESS)
@@ -1502,7 +1515,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 #endif
    panvk_draw_prepare_attributes(cmdbuf, draw);
 
-   if (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, VS))
+   if (vs_desc_dirty)
       panvk_draw_prepare_vs_copy_desc_job(cmdbuf, draw);
 
    draw->tls = batch->tls.gpu;

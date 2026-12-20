@@ -121,6 +121,22 @@ get_preload_shader(struct panvk_device *dev, const struct preload_key *key,
    return VK_SUCCESS;
 }
 
+static inline struct pan_fb_bbox
+clamped_tiling_area(const struct pan_fb_layout *fb)
+{
+   const struct pan_fb_bbox fb_area =
+      pan_fb_bbox_from_xywh(0, 0, fb->width_px, fb->height_px);
+   return pan_fb_bbox_clamp(fb->tiling_area_px, fb_area);
+}
+
+static inline bool
+v5_has_border(const struct pan_fb_layout *fb)
+{
+   const struct pan_fb_bbox t = clamped_tiling_area(fb);
+   const struct pan_fb_bbox r = pan_fb_bbox_clamp(fb->render_area_px, t);
+   return !pan_fb_bbox_equal(t, r);
+}
+
 static VkResult
 emit_preload_rect(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *fb,
                   const struct pan_fb_load *load, uint32_t mask, bool zs,
@@ -128,7 +144,7 @@ emit_preload_rect(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *f
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
-   const bool has_border = pan_fb_has_partial_tiles(fb);
+   const bool has_border = v5_has_border(fb);
    bool preload_z = zs && (load->z.in_bounds_load == PAN_FB_LOAD_IMAGE ||
                            (has_border && load->z.border_load == PAN_FB_LOAD_IMAGE));
    bool preload_s = zs && (load->s.in_bounds_load == PAN_FB_LOAD_IMAGE ||
@@ -357,8 +373,8 @@ emit_preload_border_strips(struct panvk_cmd_buffer *cmdbuf,
                            const struct pan_fb_load *load,
                            uint32_t mask, bool is_zs)
 {
-   const struct pan_fb_bbox t = fb->tiling_area_px;
-   const struct pan_fb_bbox r = fb->render_area_px;
+   const struct pan_fb_bbox t = clamped_tiling_area(fb);
+   const struct pan_fb_bbox r = pan_fb_bbox_clamp(fb->render_area_px, t);
    struct pan_fb_bbox strips[4];
    unsigned n = 0;
 
@@ -390,7 +406,7 @@ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
    if (!load)
       return VK_SUCCESS;
 
-   const bool has_border = pan_fb_has_partial_tiles(fb);
+   const bool has_border = v5_has_border(fb);
    uint32_t full_mask = 0;
    uint32_t border_mask = 0;
    for (unsigned rt = 0; rt < fb->rt_count; rt++) {
@@ -416,10 +432,11 @@ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
    if (result != VK_SUCCESS)
       return result;
 
+   const struct pan_fb_bbox tiling_clamped = clamped_tiling_area(fb);
    /* Injection prepends jobs: insert color first so depth/stencil executes
     * before color and both execute before application tiler jobs. */
    if (full_mask) {
-      result = emit_preload_rect(cmdbuf, fb, load, full_mask, false, &fb->tiling_area_px);
+      result = emit_preload_rect(cmdbuf, fb, load, full_mask, false, &tiling_clamped);
       if (result != VK_SUCCESS)
          return result;
    }
@@ -429,7 +446,7 @@ panvk_v5_cmd_get_frame_shaders(struct panvk_cmd_buffer *cmdbuf,
          return result;
    }
    if (zs_full) {
-      result = emit_preload_rect(cmdbuf, fb, load, 0, true, &fb->tiling_area_px);
+      result = emit_preload_rect(cmdbuf, fb, load, 0, true, &tiling_clamped);
       if (result != VK_SUCCESS)
          return result;
    }

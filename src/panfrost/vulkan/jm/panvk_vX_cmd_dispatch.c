@@ -107,7 +107,8 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
       return;
 
    if (compute_state_dirty(cmdbuf, CS) ||
-       compute_state_dirty(cmdbuf, DESC_STATE)) {
+       compute_state_dirty(cmdbuf, DESC_STATE) ||
+       (PAN_ARCH == 5 && compute_state_dirty(cmdbuf, PUSH_UNIFORMS))) {
       result = panvk_per_arch(cmd_prepare_dyn_ssbos)(cmdbuf, desc_state, cs,
                                                      cs_desc_state);
       if (result != VK_SUCCESS)
@@ -165,7 +166,7 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    }
 
 #if PAN_ARCH == 5
-   panvk_midgard_bind_push_ubo(cs, cs_desc_state, cmdbuf->state.compute.push_uniforms);
+   panvk_v5_bind_push_ubo(cmdbuf, cs, cs_desc_state, cmdbuf->state.compute.push_uniforms);
 #endif
    pan_section_pack(job.cpu, COMPUTE_JOB, DRAW, cfg) {
       cfg.state = panvk_priv_mem_dev_addr(cs->rsd);
