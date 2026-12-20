@@ -90,10 +90,10 @@ panvk_v5_get_blend_shader(struct panvk_device *dev,
    pan_postprocess_nir(nir, inputs.gpu_id);
 
    enum pipe_format formats[8] = {0};
-   formats[rt] = key.format;
+   formats[rt] = GENX(pan_blend_shader_fmt)(key.format);
    NIR_PASS(_, nir, pan_nir_lower_framebuffer, formats,
             pan_raw_format_mask_midgard(formats), MAX2(key.nr_samples, 1),
-            inputs.gpu_id < 0x700);
+            (inputs.gpu_id >> 16) < 0x700);
 
    VkResult result = panvk_v5_create_internal_shader(dev, nir, &inputs, &shader);
    ralloc_free(nir);
@@ -155,6 +155,7 @@ panvk_v5_blend_emit_descs(struct panvk_cmd_buffer *cmdbuf,
          rt->nr_samples = MAX2(samples[i], 1);
          rt->equation = (struct pan_blend_equation){
             .blend_enable = att->blend_enable,
+            .is_float = util_format_is_float(rt->format),
             .color_mask = att->write_mask,
             .rgb_func = vk_blend_op_to_pipe(att->color_blend_op),
             .rgb_src_factor = vk_blend_factor_to_pipe(att->src_color_blend_factor),

@@ -194,9 +194,13 @@ write_buffer_desc(struct panvk_descriptor_set *set,
          uint32_t pad[6];
       } padded_desc = {0};
 
+      uint32_t ubo_entries = DIV_ROUND_UP(range, 16);
+#if PAN_ARCH == 5
+      ubo_entries = CLAMP(ubo_entries, 1u, 4096u);
+#endif
       pan_pack(&padded_desc.ubo, UNIFORM_BUFFER, cfg) {
          cfg.pointer = panvk_buffer_gpu_ptr(buffer, info->offset);
-         cfg.entries = DIV_ROUND_UP(range, 16);
+         cfg.entries = ubo_entries;
       }
 
       write_desc(set, binding, elem, &padded_desc, NO_SUBDESC);
@@ -490,7 +494,7 @@ panvk_init_iub(struct panvk_descriptor_set *set, uint32_t binding,
 
    pan_pack(&padded_desc.ubo, UNIFORM_BUFFER, cfg) {
       cfg.pointer = iub_data_dev;
-      cfg.entries = iub_size_dev;
+      cfg.entries = PAN_ARCH == 5 ? CLAMP(DIV_ROUND_UP(iub_size_dev, 16u), 1u, 4096u) : iub_size_dev;
    }
    write_desc(set, binding, 0, &padded_desc, NO_SUBDESC);
 #else

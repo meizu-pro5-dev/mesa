@@ -36,6 +36,8 @@ struct panvk_shader_desc_state {
    void *table_hosts[PANVK_BIFROST_DESC_TABLE_COUNT];
    void *img_attrib_host;
    uint64_t last_push_gpu;
+   uint32_t last_push_index;
+   uint32_t ubo_table_count;
 #endif
 #else
    struct {

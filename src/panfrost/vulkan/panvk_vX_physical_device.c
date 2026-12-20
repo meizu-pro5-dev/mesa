@@ -717,7 +717,7 @@ panvk_per_arch(get_physical_device_properties)(
       /* Each uniform entry is 16-byte and the number of entries is encoded in a
        * 12-bit field, with the minus(1) modifier, which gives 2^20.
        */
-      .maxUniformBufferRange = 1 << 20,
+      .maxUniformBufferRange = PAN_ARCH == 5 ? (1 << 16) : (1 << 20),
       /* Storage buffer access is lowered to globals, so there's no limit here,
        * except for the SW-descriptor we use to encode storage buffer
        * descriptors, where the size is a 32-bit field.

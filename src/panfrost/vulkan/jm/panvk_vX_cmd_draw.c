@@ -504,7 +504,7 @@ panvk_draw_prepare_varyings(struct panvk_cmd_buffer *cmdbuf,
             cfg.special = i == PANVK_VARY_BUF_FRAGCOORD
                              ? MALI_ATTRIBUTE_SPECIAL_FRAG_COORD
                           : i == PANVK_VARY_BUF_PNTCOORD
-                             ? MALI_ATTRIBUTE_SPECIAL_POINT_COORD_MAX_Y
+                             ? MALI_ATTRIBUTE_SPECIAL_POINT_COORD_MIN_Y
                              : MALI_ATTRIBUTE_SPECIAL_FRONT_FACING;
          }
          continue;
@@ -713,7 +713,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
 
    unsigned attrib_buf_count = (num_vbs + num_imgs) * 2;
 #if PAN_ARCH == 5
-   attrib_buf_count += 2;
+   attrib_buf_count += 4;
 #endif
    struct pan_ptr bufs = panvk_cmd_alloc_desc_array(
       cmdbuf, attrib_buf_count + 1, ATTRIBUTE_BUFFER);
@@ -795,7 +795,7 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
    for (unsigned id = PAN_VERTEX_ID; id <= PAN_INSTANCE_ID; id++) {
       if (id >= attrib_count)
          continue;
-      unsigned buf_i = attrib_buf_count - 2 + (id - PAN_VERTEX_ID);
+      unsigned buf_i = attrib_buf_count - 4 + (id - PAN_VERTEX_ID) * 2;
       if (id == PAN_VERTEX_ID && draw->v5_deindexed) {
          const struct vk_vertex_binding_state binding = {.stride = 4};
          const struct panvk_attrib_buf ids = {
@@ -1188,17 +1188,22 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
       }
 
 #if PAN_ARCH == 5
-      if (cmdbuf->state.gfx.fs.shader) {
-         const struct panvk_shader_variant *fs_var =
-            panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
+      const struct panvk_shader_variant *fs_var =
+         panvk_shader_only_variant(get_fs(cmdbuf));
+      if (fs_var) {
          panvk_v5_bind_push_ubo(cmdbuf, fs_var, &cmdbuf->state.gfx.fs.desc,
                                 cmdbuf->state.gfx.fs.push_uniforms);
+         cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
+         cfg.push_uniforms = cmdbuf->state.gfx.fs.push_uniforms;
+         cfg.textures = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
+         cfg.samplers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
       }
-#endif
+#else
       cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
       cfg.push_uniforms = cmdbuf->state.gfx.fs.push_uniforms;
       cfg.textures = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
       cfg.samplers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
+#endif
 
       cfg.occlusion_query = cmdbuf->state.gfx.occlusion_query.mode;
       cfg.occlusion = cmdbuf->state.gfx.occlusion_query.ptr;
@@ -1235,10 +1240,11 @@ panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
                              struct panvk_draw_data *draw)
 {
    struct panvk_batch *batch = cmdbuf->cur_batch;
-   const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
-   struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
    struct pan_ptr ptr;
+#if PAN_ARCH >= 6
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+   struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
    VkResult result = panvk_per_arch(meta_get_copy_desc_job)(
       cmdbuf, fs, &cmdbuf->state.gfx.desc_state, fs_desc_state, 0, &ptr);
 
@@ -1249,6 +1255,7 @@ panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
       util_dynarray_append(&batch->jobs, ptr.cpu);
 
    draw->jobs.frag_copy_desc = ptr;
+#endif
 
    ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
    util_dynarray_append(&batch->jobs, ptr.cpu);
@@ -1352,7 +1359,7 @@ panvk_draw_prepare_fs_copy_desc_job(struct panvk_cmd_buffer *cmdbuf,
                                     struct panvk_draw_data *draw)
 {
    const struct panvk_shader_variant *fs =
-      panvk_shader_only_variant(cmdbuf->state.gfx.fs.shader);
+      panvk_shader_only_variant(get_fs(cmdbuf));
    struct panvk_shader_desc_state *fs_desc_state = &cmdbuf->state.gfx.fs.desc;
    struct panvk_batch *batch = cmdbuf->cur_batch;
    struct pan_ptr ptr;

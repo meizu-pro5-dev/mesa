@@ -1341,12 +1341,29 @@ panvk_compile_shader(struct panvk_device *dev,
    if (info->robustness->storage_buffers == VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_ROBUST_BUFFER_ACCESS_2_EXT)
       robust2_modes |= nir_var_mem_ssbo;
 
+   bool no_fp16_accum = false;
+#if PAN_ARCH == 5
+   if (info->stage == MESA_SHADER_FRAGMENT && state && state->rp) {
+      for (unsigned i = 0; i < state->rp->color_attachment_count; i++) {
+         VkFormat fmt = state->rp->color_attachment_formats[i];
+         if (fmt == VK_FORMAT_UNDEFINED)
+            continue;
+         enum pipe_format pfmt = vk_format_to_pipe_format(fmt);
+         if (util_format_is_float(pfmt) ||
+             util_format_get_component_bits(pfmt, UTIL_FORMAT_COLORSPACE_RGB, 0) > 8) {
+            no_fp16_accum = true;
+            break;
+         }
+      }
+   }
+#endif
    struct pan_compile_inputs inputs = {
       .gpu_id = phys_dev->kmod.dev->props.gpu_id,
       .gpu_variant = phys_dev->kmod.dev->props.gpu_variant,
       .view_mask = (state && state->rp) ? state->rp->view_mask : 0,
       .robust2_modes = robust2_modes,
       .robust_descriptors = dev->vk.enabled_features.nullDescriptor,
+      .no_fp16_accum = no_fp16_accum,
    };
 
    switch (info->stage) {

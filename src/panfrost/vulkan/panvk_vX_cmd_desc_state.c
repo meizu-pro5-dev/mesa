@@ -168,9 +168,13 @@ panvk_cmd_fill_dyn_ubos(const struct panvk_descriptor_state *desc_state,
       assert(set);
       assert(ubo_idx < ubo_count);
 
+      uint32_t dyn_entries = DIV_ROUND_UP(set->dyn_bufs[dyn_buf_idx].size, 16);
+#if PAN_ARCH == 5
+      dyn_entries = CLAMP(dyn_entries, 1u, 4096u);
+#endif
       pan_pack(&ubos[ubo_idx], UNIFORM_BUFFER, cfg) {
          cfg.pointer = set->dyn_bufs[dyn_buf_idx].dev_addr + dyn_buf_offset;
-         cfg.entries = DIV_ROUND_UP(set->dyn_bufs[dyn_buf_idx].size, 16);
+         cfg.entries = dyn_entries;
       }
    }
 }
@@ -214,8 +218,11 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
       shader_desc_state->tables[i] = ptr.gpu;
 #if PAN_ARCH == 5
       shader_desc_state->table_hosts[i] = ptr.cpu;
-      if (i == PANVK_BIFROST_DESC_TABLE_UBO)
+      if (i == PANVK_BIFROST_DESC_TABLE_UBO) {
          shader_desc_state->last_push_gpu = 0;
+         shader_desc_state->last_push_index = UINT32_MAX;
+         shader_desc_state->ubo_table_count = desc_count;
+      }
 #endif
 
       if (i == PANVK_BIFROST_DESC_TABLE_UBO)
@@ -499,7 +506,11 @@ panvk_v5_bind_push_ubo(struct panvk_cmd_buffer *cmdbuf,
       state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO];
    if (!ubos)
       return;
-   if (state->last_push_gpu != 0 && state->last_push_gpu != push_gpu) {
+   unsigned index = shader->info.ubo_count - 1;
+   if (index >= state->ubo_table_count)
+      return;
+   if (state->last_push_gpu != 0 &&
+       (state->last_push_gpu != push_gpu || state->last_push_index != index)) {
       size_t tbl_bytes = shader->info.ubo_count * pan_size(UNIFORM_BUFFER);
       struct pan_ptr ptr = panvk_cmd_alloc_dev_mem(
          cmdbuf, desc, tbl_bytes, PANVK_DESCRIPTOR_SIZE);
@@ -509,15 +520,16 @@ panvk_v5_bind_push_ubo(struct panvk_cmd_buffer *cmdbuf,
                    (shader->info.ubo_count - 1) * pan_size(UNIFORM_BUFFER));
          state->tables[PANVK_BIFROST_DESC_TABLE_UBO] = ptr.gpu;
          state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO] = ptr.cpu;
+         state->ubo_table_count = shader->info.ubo_count;
          ubos = ptr.cpu;
       }
    }
-   unsigned index = shader->info.ubo_count - 1;
    unsigned bytes = MAX2(shader->fau.total_count * 8u, 16u);
    pan_pack(&ubos[index], UNIFORM_BUFFER, cfg) {
       cfg.pointer = push_gpu;
-      cfg.entries = DIV_ROUND_UP(bytes, 16u);
+      cfg.entries = CLAMP(DIV_ROUND_UP(bytes, 16u), 1u, 4096u);
    }
    state->last_push_gpu = push_gpu;
+   state->last_push_index = index;
 }
 #endif
