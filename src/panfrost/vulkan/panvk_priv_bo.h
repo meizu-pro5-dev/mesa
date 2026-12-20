@@ -7,6 +7,7 @@
 #define PANVK_PRIV_BO_H
 
 #include <vulkan/vulkan_core.h>
+#include "panvk_residency.h"
 
 #include "util/list.h"
 #include "util/u_atomic.h"
@@ -16,6 +17,7 @@ struct panvk_kmod_bo;
 /* Used for internal object allocation. */
 struct panvk_priv_bo {
    struct list_head node;
+   struct panvk_resident_bo residency;
    uint64_t refcnt;
    struct panvk_device *dev;
    struct pan_kmod_bo *bo;

@@ -17,6 +17,7 @@
 #include "panvk_macros.h"
 #include "panvk_mempool.h"
 #include "panvk_physical_device.h"
+#include "panvk_residency.h"
 #include "panvk_utrace_perfetto.h"
 
 #include "kmod/pan_kmod.h"
@@ -70,6 +71,9 @@ struct panvk_device {
       struct pan_kmod_dev *dev;
       struct pan_kmod_allocator allocator;
    } kmod;
+
+   struct list_head resident_bos;
+   uint32_t resident_bo_count;
 
    struct panvk_priv_bo *tiler_heap;
    struct panvk_priv_bo *indirect_varying_buffer;

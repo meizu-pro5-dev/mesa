@@ -59,6 +59,7 @@
    void panvk_v##_ver##_destroy_device(                                        \
       struct panvk_device *device, const VkAllocationCallbacks *pAllocator)
 
+PER_ARCH_FUNCS(5);
 PER_ARCH_FUNCS(6);
 PER_ARCH_FUNCS(7);
 PER_ARCH_FUNCS(10);
@@ -408,6 +409,8 @@ panvk_physical_device_init(struct panvk_physical_device *device,
    }
 
    switch (arch) {
+   case 5:
+      break;
    case 6:
    case 7:
       if (!os_get_option("PAN_I_WANT_A_BROKEN_VULKAN_DRIVER")) {

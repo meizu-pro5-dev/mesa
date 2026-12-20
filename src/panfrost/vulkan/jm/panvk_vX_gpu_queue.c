@@ -46,6 +46,13 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       util_dynarray_foreach(&batch->jobs, void *, job)
          memset((*job), 0, 4 * 4);
 
+#if PAN_ARCH == 5
+      if (batch->fb.desc.cpu) {
+         memcpy(pan_section_ptr(batch->fb.desc.cpu, FRAMEBUFFER, TILER),
+                &batch->tiler.ctx_templ, sizeof(batch->tiler.ctx_templ));
+         pan_section_pack(batch->fb.desc.cpu, FRAMEBUFFER, TILER_WEIGHTS, cfg) {}
+      }
+#else
       /* Reset the tiler before re-issuing the batch */
       if (batch->tiler.ctx_descs.cpu) {
          memcpy(batch->tiler.heap_desc.cpu, &batch->tiler.heap_templ,
@@ -56,6 +63,7 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
          for (uint32_t i = 0; i < batch->fb.layer_count; i++)
             memcpy(&ctxs[i], &batch->tiler.ctx_templ, sizeof(*ctxs));
       }
+#endif
 
       /* We don't keep track of BO <-> job relationship, so let's just flush the
        * whole desc pool for now. */
@@ -228,8 +236,10 @@ panvk_signal_event_syncobjs(struct panvk_gpu_queue *queue,
    }
 }
 
-VkResult
-panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
+static VkResult
+panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
+                             struct vk_queue_submit *submit,
+                             const struct panvk_bo_snapshot *resident)
 {
    struct panvk_gpu_queue *queue = container_of(vk_queue, struct panvk_gpu_queue, vk);
    struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
@@ -257,7 +267,7 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
                            panvk_pool_num_bos(&cmdbuf->tls_pool) +
                            batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
                            (batch->blit.dst ? 1 : 0) +
-                           (batch->vtc_jc.first_tiler ? 1 : 0) + 1;
+                           (batch->vtc_jc.first_tiler ? 1 : 0) + 1 + resident->count;
          unsigned bo_idx = 0;
          uint32_t bos[nr_bos];
 
@@ -283,7 +293,14 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
             bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
 
          bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
-         assert(bo_idx == nr_bos);
+         for (uint32_t i = 0; i < resident->count; i++) {
+            if (resident->bos[i] != dev->tiler_heap->bo &&
+                (!dev->indirect_varying_buffer ||
+                 resident->bos[i] != dev->indirect_varying_buffer->bo))
+               bos[bo_idx++] = pan_kmod_bo_handle(resident->bos[i]);
+         }
+         assert(bo_idx <= nr_bos);
+         nr_bos = bo_idx;
 
          /* Merge identical BO entries. */
          for (unsigned x = 0; x < nr_bos; x++) {
@@ -321,6 +338,22 @@ panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue, struct vk_queue_subm
    }
 
    return VK_SUCCESS;
+}
+
+VkResult
+panvk_per_arch(gpu_queue_submit)(struct vk_queue *vk_queue,
+                                 struct vk_queue_submit *submit)
+{
+   struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
+   struct panvk_bo_snapshot resident = {0};
+#if PAN_ARCH == 5
+   VkResult res = panvk_device_snapshot_bos(dev, &resident);
+   if (res != VK_SUCCESS)
+      return res;
+#endif
+   VkResult submitted = panvk_gpu_queue_submit_inner(vk_queue, submit, &resident);
+   panvk_device_finish_bo_snapshot(dev, &resident);
+   return submitted;
 }
 
 VkResult

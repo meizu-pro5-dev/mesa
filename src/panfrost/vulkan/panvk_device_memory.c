@@ -212,6 +212,7 @@ panvk_AllocateMemory(VkDevice _device,
    p_atomic_add(&physical_device->memory.heap_used,
                 (uint64_t)pan_kmod_bo_size(mem->bo));
 
+   panvk_device_add_resident_bo(device, &mem->residency, mem->bo);
    *pMem = panvk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;
@@ -240,6 +241,8 @@ panvk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
 
    if (mem == NULL)
       return;
+
+   panvk_device_remove_resident_bo(device, &mem->residency);
 
    struct panvk_physical_device *physical_device =
       to_panvk_physical_device(device->vk.physical);

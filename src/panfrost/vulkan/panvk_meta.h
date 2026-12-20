@@ -18,6 +18,10 @@
 
 enum panvk_meta_object_key_type {
    PANVK_META_OBJECT_KEY_BLEND_SHADER = VK_META_OBJECT_KEY_DRIVER_OFFSET,
+   PANVK_META_OBJECT_KEY_V5_FB_PRELOAD_SHADER,
+   PANVK_META_OBJECT_KEY_V5_INDEX_GATHER_SHADER,
+   PANVK_META_OBJECT_KEY_V5_DISPATCH_PATCH_SHADER,
+   PANVK_META_OBJECT_KEY_V5_QUERY_SHADER,
    PANVK_META_OBJECT_KEY_COPY_DESC_SHADER,
    PANVK_META_OBJECT_KEY_FB_ZS_PRELOAD_SHADER,
    PANVK_META_OBJECT_KEY_FB_COLOR_PRELOAD_SHADER,
@@ -181,7 +185,11 @@ panvk_meta_copy_get_image_properties(struct panvk_image *img,
    if (mod == DRM_FORMAT_MOD_ARM_16X16_BLOCK_U_INTERLEAVED ||
        drm_is_afbc(mod)) {
       props.tile_size.width = 16;
+#if defined(PAN_ARCH) && PAN_ARCH == 5
+      props.tile_size.height = 8;
+#else
       props.tile_size.height = 16;
+#endif
       props.tile_size.depth = 1;
    } else {
       /* When linear, pretend we have a 1D-tile so we end up with a <64,1,1>

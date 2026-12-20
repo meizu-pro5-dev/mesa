@@ -54,8 +54,12 @@ struct panvk_batch {
       struct pan_tiler_context ctx;
       struct pan_ptr heap_desc;
       struct pan_ptr ctx_descs;
+#if PAN_ARCH >= 6
       struct mali_tiler_heap_packed heap_templ;
       struct mali_tiler_context_packed ctx_templ;
+#else
+      struct mali_tiler_context_packed ctx_templ;
+#endif
    } tiler;
    struct pan_tls_info tlsinfo;
    unsigned wls_total_size;

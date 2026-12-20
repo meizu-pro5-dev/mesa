@@ -39,6 +39,16 @@ struct panvk_ssbo_addr {
 };
 #endif
 
+#if defined(PAN_ARCH) && PAN_ARCH == 5
+struct panvk_midgard_texture_desc {
+   uint64_t pointer;
+   uint32_t width, height, depth;
+   uint32_t layers, levels, samples;
+};
+static_assert(sizeof(struct panvk_midgard_texture_desc) == PANVK_DESCRIPTOR_SIZE,
+              "wrong Midgard texture descriptor size");
+#endif
+
 struct panvk_descriptor_set {
    struct vk_object_base base;
    struct panvk_descriptor_pool *pool;

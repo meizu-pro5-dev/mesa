@@ -168,18 +168,25 @@ panvk_meta_cleanup(struct panvk_device *device)
 static VkResult
 panvk_precomp_init(struct panvk_device *device)
 {
+#if PAN_ARCH == 5
+   device->precomp_cache = NULL;
+   return VK_SUCCESS;
+#else
    device->precomp_cache = panvk_per_arch(precomp_cache_init)(device);
 
    if (device->precomp_cache == NULL)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
    return VK_SUCCESS;
+#endif
 }
 
 static void
 panvk_precomp_cleanup(struct panvk_device *device)
 {
+#if PAN_ARCH >= 6
    panvk_per_arch(precomp_cache_cleanup)(device->precomp_cache);
+#endif
 }
 
 /* Always reserve the lower 32MB. */
@@ -445,6 +452,7 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
 #endif
 
    simple_mtx_init(&device->as.lock, mtx_plain);
+   list_inithead(&device->resident_bos);
 
    /* capture/replay requires a separate AS for fixed allocations. */
    if (device->vk.enabled_features.bufferDeviceAddressCaptureReplay) {

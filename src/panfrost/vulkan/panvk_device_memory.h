@@ -9,12 +9,14 @@
 #include <stdint.h>
 
 #include "vk_device_memory.h"
+#include "panvk_residency.h"
 
 struct panvk_priv_bo;
 
 struct panvk_device_memory {
    struct vk_device_memory vk;
    struct pan_kmod_bo *bo;
+   struct panvk_resident_bo residency;
    struct {
       uint64_t dev;
       void *host;

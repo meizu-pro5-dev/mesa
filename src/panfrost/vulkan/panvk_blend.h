@@ -28,7 +28,21 @@ struct panvk_blend_info {
    bool any_dest_read;
    bool needs_shader;
    bool shader_loads_blend_const;
+#if PAN_ARCH == 5
+   uint64_t legacy_shader;
+   unsigned work_reg_count;
+#endif
 };
+
+#if PAN_ARCH == 5
+struct panvk_device;
+VkResult panvk_v5_get_blend_shader(struct panvk_device *dev,
+                                   const struct pan_blend_state *state,
+                                   nir_alu_type src0_type,
+                                   nir_alu_type src1_type,
+                                   unsigned rt, uint64_t *address,
+                                   unsigned *work_regs);
+#endif
 
 VkResult panvk_per_arch(blend_emit_descs)(struct panvk_cmd_buffer *cmdbuf,
                                           struct mali_blend_packed *bds);

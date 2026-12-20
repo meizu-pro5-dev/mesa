@@ -27,7 +27,11 @@
 extern const struct vk_device_shader_ops panvk_per_arch(device_shader_ops);
 
 #define MAX_RTS 8
+#if PAN_ARCH == 5
+#define MAX_VS_ATTRIBS PAN_MAX_ATTRIBUTE
+#else
 #define MAX_VS_ATTRIBS 16
+#endif
 
 #if PAN_ARCH < 9
 
@@ -66,6 +70,11 @@ enum panvk_varying_buf_id {
    PANVK_VARY_BUF_GENERAL,
    PANVK_VARY_BUF_POSITION,
    PANVK_VARY_BUF_PSIZ,
+#if PAN_ARCH == 5
+   PANVK_VARY_BUF_FRAGCOORD,
+   PANVK_VARY_BUF_PNTCOORD,
+   PANVK_VARY_BUF_FACE,
+#endif
 
    /* Keep last */
    PANVK_VARY_BUF_MAX,

@@ -32,6 +32,10 @@ struct panvk_shader_desc_state {
    uint64_t tables[PANVK_BIFROST_DESC_TABLE_COUNT];
    uint64_t img_attrib_table;
    uint64_t dyn_ssbos;
+#if PAN_ARCH == 5
+   void *table_hosts[PANVK_BIFROST_DESC_TABLE_COUNT];
+   void *img_attrib_host;
+#endif
 #else
    struct {
       uint64_t dev_addr;
@@ -93,5 +97,27 @@ VkResult panvk_per_arch(cmd_prepare_shader_res_table)(
 VkResult panvk_per_arch(cmd_prepare_push_descs)(
    struct panvk_cmd_buffer *cmdbuf, struct panvk_descriptor_state *desc_state,
    uint32_t used_set_mask);
+
+
+#if defined(PAN_ARCH) && PAN_ARCH == 5
+static inline void
+panvk_midgard_bind_push_ubo(const struct panvk_shader_variant *shader,
+                            const struct panvk_shader_desc_state *state,
+                            uint64_t push_gpu)
+{
+   if (!shader || !shader->info.ubo_count)
+      return;
+   struct mali_uniform_buffer_packed *ubos =
+      state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO];
+   if (!ubos)
+      return;
+   unsigned index = shader->info.ubo_count - 1;
+   unsigned bytes = MAX2(shader->fau.total_count * 8u, 16u);
+   pan_pack(&ubos[index], UNIFORM_BUFFER, cfg) {
+      cfg.pointer = push_gpu;
+      cfg.entries = DIV_ROUND_UP(bytes, 16);
+   }
+}
+#endif
 
 #endif

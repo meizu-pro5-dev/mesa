@@ -95,7 +95,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_sampler_mirror_clamp_to_edge = true,
       .KHR_sampler_ycbcr_conversion = true,
       .KHR_separate_depth_stencil_layouts = true,
-      .KHR_shader_clock = true,
+      .KHR_shader_clock = PAN_ARCH >= 6,
       .KHR_shader_draw_parameters = true,
       .KHR_shader_expect_assume = true,
       .KHR_shader_float_controls = true,
@@ -107,7 +107,7 @@ panvk_per_arch(get_physical_device_extensions)(
       .KHR_shader_quad_control = has_vk1_2,
       .KHR_shader_relaxed_extended_instruction = true,
       .KHR_shader_subgroup_extended_types = has_vk1_1,
-      .KHR_shader_subgroup_rotate = true,
+      .KHR_shader_subgroup_rotate = PAN_ARCH >= 6,
       .KHR_shader_subgroup_uniform_control_flow = has_vk1_1,
       .KHR_shader_terminate_invocation = true,
       .KHR_spirv_1_4 = PAN_ARCH >= 10,
@@ -190,8 +190,8 @@ panvk_per_arch(get_physical_device_extensions)(
       .EXT_shader_demote_to_helper_invocation = true,
       .EXT_shader_replicated_composites = true,
       .EXT_shader_stencil_export = true,
-      .EXT_shader_subgroup_ballot = true,
-      .EXT_shader_subgroup_vote = true,
+      .EXT_shader_subgroup_ballot = PAN_ARCH >= 6,
+      .EXT_shader_subgroup_vote = PAN_ARCH >= 6,
       .EXT_subgroup_size_control = has_vk1_1,
       .EXT_texel_buffer_alignment = true,
       .EXT_astc_decode_mode = PAN_ARCH >= 9,
@@ -633,6 +633,9 @@ get_api_version()
    if (PAN_ARCH >= 10)
       return VK_MAKE_API_VERSION(0, 1, 4, VK_HEADER_VERSION);
 
+   if (PAN_ARCH == 5)
+      return VK_MAKE_API_VERSION(0, 1, 1, VK_HEADER_VERSION);
+
    return VK_MAKE_API_VERSION(0, 1, 0, VK_HEADER_VERSION);
 }
 
@@ -808,10 +811,15 @@ panvk_per_arch(get_physical_device_properties)(
        * As such we limit to the max threads per workgroup supported by the GPU.
        */
       .maxComputeWorkGroupInvocations =
-         device->kmod.dev->props.max_threads_per_wg,
-      .maxComputeWorkGroupSize = {device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg,
-                                  device->kmod.dev->props.max_threads_per_wg},
+         PAN_ARCH == 5 ? MIN2(128, device->kmod.dev->props.max_threads_per_wg)
+                       : device->kmod.dev->props.max_threads_per_wg,
+      .maxComputeWorkGroupSize = {
+         PAN_ARCH == 5 ? MIN2(128, device->kmod.dev->props.max_threads_per_wg)
+                       : device->kmod.dev->props.max_threads_per_wg,
+         PAN_ARCH == 5 ? MIN2(128, device->kmod.dev->props.max_threads_per_wg)
+                       : device->kmod.dev->props.max_threads_per_wg,
+         PAN_ARCH == 5 ? MIN2(128, device->kmod.dev->props.max_threads_per_wg)
+                       : device->kmod.dev->props.max_threads_per_wg},
       /* 8-bit subpixel precision. */
       .subPixelPrecisionBits = 8,
       .subTexelPrecisionBits = 8,
@@ -896,13 +904,14 @@ panvk_per_arch(get_physical_device_properties)(
       .subgroupSupportedStages =
          VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT,
       .subgroupSupportedOperations =
+         PAN_ARCH == 5 ? VK_SUBGROUP_FEATURE_BASIC_BIT : (
          VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT |
          VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT |
          VK_SUBGROUP_FEATURE_SHUFFLE_BIT |
          VK_SUBGROUP_FEATURE_SHUFFLE_RELATIVE_BIT |
          VK_SUBGROUP_FEATURE_CLUSTERED_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT |
          VK_SUBGROUP_FEATURE_ROTATE_BIT |
-         VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT,
+         VK_SUBGROUP_FEATURE_ROTATE_CLUSTERED_BIT),
       .subgroupQuadOperationsInAllStages = false,
       .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES,
       .maxMultiviewViewCount = 8,
