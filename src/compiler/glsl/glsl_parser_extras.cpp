@@ -417,6 +417,23 @@ _mesa_glsl_parse_state::set_valid_gl_and_glsl_versions(YYLTYPE *locp)
       }
    }
 
+   /* Midgard / ES 3.1 compat: accept `#version 320 es` as ES 3.10 when ES 3.10
+    * is supported, so apps that blindly stamp `#version 320 es` on ordinary
+    * VS/FS/CS shaders compile cleanly while
+    * true ES 3.20-only builtins/stages still fail safely during parsing.
+    */
+   if (!supported && this->es_shader && this->language_version == 320) {
+      for (unsigned i = 0; i < this->num_supported_versions; i++) {
+         if (this->supported_versions[i].ver == 310 &&
+             this->supported_versions[i].es) {
+            this->language_version = 310;
+            this->gl_version = this->supported_versions[i].gl_ver;
+            supported = true;
+            break;
+         }
+      }
+   }
+
    if (!supported) {
       if (locp) {
          _mesa_glsl_error(locp, this, "%s is not supported. "
