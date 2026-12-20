@@ -60,7 +60,7 @@ panvk_image_can_use_afbc(
     * GetPhysicalDeviceImageFormatProperties2() and we don't have enough
     * information to conduct a full image property check in this context.
     */
-   return !PANVK_DEBUG(NO_AFBC) &&
+   return arch >= 6 && !PANVK_DEBUG(NO_AFBC) &&
           !(usage &
             (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&
           pan_query_afbc(&phys_dev->kmod.dev->props) &&
@@ -208,8 +208,8 @@ panvk_image_can_use_mod(struct panvk_image *image,
           image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
 
    if (drm_is_afbc(mod)) {
-      /* AFBC explicitly disabled. */
-      if (PANVK_DEBUG(NO_AFBC))
+      /* AFBC explicitly disabled or unsupported on Midgard v5. */
+      if (arch <= 5 || PANVK_DEBUG(NO_AFBC))
          return false;
 
       /* Can't do AFBC if store/host copy is requested. */

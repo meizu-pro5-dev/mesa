@@ -20,9 +20,69 @@
 #include "pan_nir.h"
 
 struct panvk_lower_input_attachment_load_ctx {
+   const struct vk_graphics_pipeline_state *state;
    uint32_t ro_color_mask;
    uint32_t input_attachment_read;
 };
+
+#if PAN_ARCH == 5
+static nir_def *
+v5_emit_color_tile_load(nir_builder *b, unsigned rt,
+                        unsigned num_components, unsigned bit_size,
+                        nir_alu_type dest_type,
+                        enum gl_access_qualifier access,
+                        nir_io_semantics iosem)
+{
+   iosem.location = FRAG_RESULT_DATA0 + rt;
+   unsigned load_bits = bit_size == 16 ? 16 : 32;
+   nir_def *val = nir_load_output(b, 4, load_bits, nir_imm_int(b, 0),
+                                  .dest_type = dest_type,
+                                  .io_semantics = iosem);
+   if (load_bits != bit_size)
+      val = nir_convert_to_bit_size(b, val, nir_alu_type_get_base_type(dest_type), bit_size);
+   return nir_trim_vector(b, val, num_components);
+}
+
+static nir_def *
+v5_emit_zs_tile_load(nir_builder *b, nir_intrinsic_instr *intr,
+                     nir_alu_type dest_type, nir_io_semantics iosem)
+{
+   iosem.location = dest_type == nir_type_float32 ? FRAG_RESULT_DEPTH
+                                                  : FRAG_RESULT_STENCIL;
+   if (iosem.location == FRAG_RESULT_STENCIL) {
+      nir_def *raw = nir_load_raw_output_pan(b, 4, 32, intr->src[2].ssa,
+                                             .io_semantics = iosem);
+      nir_def *s = nir_iand_imm(b, nir_channel(b, raw, 0), BITFIELD_MASK(8));
+      return nir_resize_vector(b, s, intr->def.num_components);
+   }
+   nir_def *z = nir_load_output(b, 4, 32, nir_imm_int(b, 0),
+                                .dest_type = dest_type,
+                                .io_semantics = iosem);
+   return nir_trim_vector(b, z, intr->def.num_components);
+}
+
+static nir_def *
+v5_emit_dynamic_color_tile_load(nir_builder *b, nir_def *target, unsigned rt,
+                                unsigned num_components, unsigned bit_size,
+                                nir_alu_type dest_type,
+                                enum gl_access_qualifier access,
+                                nir_io_semantics iosem)
+{
+   if (rt >= 7)
+      return v5_emit_color_tile_load(b, 7, num_components, bit_size,
+                                     dest_type, access, iosem);
+   nir_def *then_val, *else_val;
+   nir_push_if(b, nir_ieq_imm(b, target, rt));
+   then_val = v5_emit_color_tile_load(b, rt, num_components, bit_size,
+                                      dest_type, access, iosem);
+   nir_push_else(b, NULL);
+   else_val = v5_emit_dynamic_color_tile_load(b, target, rt + 1,
+                                              num_components, bit_size,
+                                              dest_type, access, iosem);
+   nir_pop_if(b, NULL);
+   return nir_if_phi(b, then_val, else_val);
+}
+#endif
 
 static bool
 collect_frag_writes(nir_builder *b, nir_intrinsic_instr *intr, void *data)
@@ -122,6 +182,79 @@ lower_input_attachment_load(nir_builder *b, nir_intrinsic_instr *intr,
    range = range == 0 ? 9 - index_imm : range;
    ctx->input_attachment_read |= BITFIELD_RANGE(index_imm, range);
 
+#if PAN_ARCH == 5
+   {
+      const struct vk_input_attachment_location_state *ial =
+         ctx->state ? ctx->state->ial : NULL;
+      nir_io_semantics iosem = {0};
+      iosem.fb_fetch_output = true;
+      iosem.fb_fetch_output_coherent = !!(nir_intrinsic_access(intr) & ACCESS_COHERENT);
+
+      if (ial && nir_src_is_const(nir_src_for_ssa(index_ssa))) {
+         uint32_t idx = index_imm;
+         uint32_t depth_idx = ial->depth_att == MESA_VK_ATTACHMENT_NO_INDEX
+                                 ? 0 : ial->depth_att + 1;
+         uint32_t stencil_idx = ial->stencil_att == MESA_VK_ATTACHMENT_NO_INDEX
+                                   ? 0 : ial->stencil_att + 1;
+         uint32_t static_target = ~0u;
+         if (depth_idx == idx || stencil_idx == idx) {
+            static_target = PANVK_ZS_ATTACHMENT;
+         } else {
+            for (unsigned i = 0; i < ial->color_attachment_count; i++) {
+               if (ial->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+                  continue;
+               if (ial->color_map[i] + 1 == idx) {
+                  static_target = PANVK_COLOR_ATTACHMENT(i);
+                  break;
+               }
+            }
+         }
+         if (static_target == ~0u)
+            return false; /* Let nir_lower_input_attachments turn this into a texture fetch */
+         nir_def *res;
+         if (static_target < 8) {
+            res = v5_emit_color_tile_load(b, static_target,
+                                          intr->def.num_components,
+                                          intr->def.bit_size,
+                                          dest_type, nir_intrinsic_access(intr),
+                                          iosem);
+         } else {
+            res = v5_emit_zs_tile_load(b, intr, dest_type, iosem);
+         }
+         nir_def_replace(&intr->def, res);
+         return true;
+      }
+
+      nir_def *target = nir_load_input_attachment_target_pan(b, index_ssa);
+      nir_def *load_img, *load_output;
+      nir_push_if(b, nir_ine_imm(b, target, ~0));
+      {
+         nir_def *is_color_att = nir_ilt_imm(b, target, 8);
+         nir_def *load_color, *load_zs;
+         nir_push_if(b, is_color_att);
+         {
+            load_color = v5_emit_dynamic_color_tile_load(
+               b, target, 0, intr->def.num_components, intr->def.bit_size,
+               dest_type, nir_intrinsic_access(intr), iosem);
+         }
+         nir_push_else(b, NULL);
+         {
+            load_zs = v5_emit_zs_tile_load(b, intr, dest_type, iosem);
+         }
+         nir_pop_if(b, NULL);
+         load_output = nir_if_phi(b, load_color, load_zs);
+      }
+      nir_push_else(b, NULL);
+      {
+         nir_instr *load_clone = nir_instr_clone(b->shader, &intr->instr);
+         nir_builder_instr_insert(b, load_clone);
+         load_img = &nir_instr_as_intrinsic(load_clone)->def;
+      }
+      nir_pop_if(b, NULL);
+      nir_def_replace(&intr->def, nir_if_phi(b, load_output, load_img));
+      return true;
+   }
+#else
    nir_def *target = nir_load_input_attachment_target_pan(b, index_ssa);
    nir_def *load_img, *load_output;
 
@@ -214,6 +347,7 @@ lower_input_attachment_load(nir_builder *b, nir_intrinsic_instr *intr,
    nir_pop_if(b, NULL);
 
    nir_def_replace(&intr->def, nir_if_phi(b, load_output, load_img));
+#endif
 
    return true;
 }
@@ -226,6 +360,7 @@ panvk_per_arch(nir_lower_input_attachment_loads)(
 {
    bool progress = false;
    struct panvk_lower_input_attachment_load_ctx ia_load_ctx = {
+      .state = state,
       .ro_color_mask = readonly_color_mask(nir, state),
    };
 

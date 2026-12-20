@@ -17,6 +17,7 @@
 #include "compiler/glsl_types.h"
 #include "compiler/nir/nir_builder.h"
 #include "util/half_float.h"
+#include "util/log.h"
 #include "util/list.h"
 #include "util/shader_stats.h"
 #include "util/u_debug.h"
@@ -2109,8 +2110,8 @@ emit_intrinsic(compiler_context *ctx, nir_intrinsic_instr *instr)
       break;
 
    default:
-      fprintf(stderr, "Unhandled intrinsic %s\n",
-              nir_intrinsic_infos[instr->intrinsic].name);
+      mesa_loge("midgard: Unhandled intrinsic %s (stage=%d, name=%s)\n",
+              nir_intrinsic_infos[instr->intrinsic].name, ctx->stage, ctx->nir->info.name ? ctx->nir->info.name : "?");
       assert(0);
       break;
    }
@@ -2444,7 +2445,7 @@ emit_texop_native(compiler_context *ctx, nir_tex_instr *instr,
          break;
 
       default: {
-         fprintf(stderr, "Unknown texture source type: %d\n",
+         mesa_loge("midgard: Unknown texture source type: %d\n",
                  instr->src[i].src_type);
          assert(0);
       }
@@ -2471,7 +2472,7 @@ emit_tex(compiler_context *ctx, nir_tex_instr *instr)
       emit_texop_native(ctx, instr, midgard_tex_op_fetch);
       break;
    default: {
-      fprintf(stderr, "Unhandled texture op: %d\n", instr->op);
+      mesa_loge("midgard: Unhandled texture op: %d\n", instr->op);
       assert(0);
    }
    }

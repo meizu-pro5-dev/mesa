@@ -1484,6 +1484,16 @@ panvk_compile_shader(struct panvk_device *dev,
        * uploaded by the hardware.  See panvk_vX_blend.c for details.
        */
       NIR_PASS(_, nir, pan_nir_lower_fs_outputs, false);
+#else
+      if (state && state->rp) {
+         enum pipe_format rt_formats[8] = {0};
+         for (unsigned i = 0; i < MIN2(state->rp->color_attachment_count, 8); i++) {
+            if (state->rp->color_attachment_formats[i] != VK_FORMAT_UNDEFINED)
+               rt_formats[i] = vk_format_to_pipe_format(state->rp->color_attachment_formats[i]);
+         }
+         NIR_PASS(_, nir, pan_nir_lower_framebuffer, rt_formats,
+                  pan_raw_format_mask_midgard(rt_formats), 0, false);
+      }
 #endif
 
       variant->own_bin = true;
