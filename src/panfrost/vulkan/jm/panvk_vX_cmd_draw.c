@@ -1474,6 +1474,16 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       batch = panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
 
+#if PAN_ARCH == 5
+   if (vs->info.texture_count > 0 ||
+       vs->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_IMG] > 0 ||
+       vs->desc_info.dyn_ssbos.count > 0) {
+      batch->v5_sync_prev_frag = true;
+   } else if (cmdbuf->state.gfx.vb.v5_gpu_written_mask != 0) {
+      batch->v5_sync_prev_frag = true;
+   }
+#endif
+
    if (fs_user_dirty(cmdbuf)) {
       result = panvk_cmd_prepare_draw_link_shaders(cmdbuf);
       if (result != VK_SUCCESS)
@@ -2381,7 +2391,11 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
          panvk_per_arch(cmd_close_batch)(cmdbuf);
 
 #if PAN_ARCH == 5
+      VkRenderingInfo local_ri;
+      VkRenderingAttachmentInfo local_color_atts[MAX_RTS];
       if (!resuming && cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+      bool patched_ri = false;
+      if (!resuming && pRenderingInfo->colorAttachmentCount > 0) {
          for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
             const VkRenderingAttachmentInfo *att =
                &pRenderingInfo->pColorAttachments[i];
@@ -2399,10 +2413,26 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                      (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
                       att->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
                      att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
-                  if (full_overwrite)
+                  if (full_overwrite) {
+                     if (att->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE &&
+                         pRenderingInfo->colorAttachmentCount <= MAX_RTS) {
+                        if (!patched_ri) {
+                           local_ri = *pRenderingInfo;
+                           memcpy(local_color_atts,
+                                  pRenderingInfo->pColorAttachments,
+                                  pRenderingInfo->colorAttachmentCount *
+                                     sizeof(VkRenderingAttachmentInfo));
+                           local_ri.pColorAttachments = local_color_atts;
+                           patched_ri = true;
+                        }
+                        local_color_atts[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+                        memset(&local_color_atts[i].clearValue, 0,
+                               sizeof(local_color_atts[i].clearValue));
+                     }
                      img->v5_afbc_initialized = true;
-                  else
+                  } else {
                      panvk_v5_ensure_afbc_init(cmdbuf, img);
+                  }
                }
             }
             if (att->resolveImageView != VK_NULL_HANDLE &&
@@ -2415,6 +2445,9 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
                   panvk_v5_ensure_afbc_init(cmdbuf, rimg);
             }
          }
+         if (patched_ri)
+            pRenderingInfo = &local_ri;
+      }
       }
 #endif
 

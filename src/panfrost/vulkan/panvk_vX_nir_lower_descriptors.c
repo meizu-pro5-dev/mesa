@@ -1302,9 +1302,13 @@ upload_shader_desc_info(struct panvk_device *dev,
    }
 
    if (copy_count > 0) {
+      size_t bytes = copy_count * sizeof(uint32_t);
       desc_info->others.map = panvk_pool_upload_aligned(
          &dev->mempools.rw, lower_info->others[0].map,
-         copy_count * sizeof(uint32_t), sizeof(uint32_t));
+         bytes, sizeof(uint32_t));
+      desc_info->others.cpu_map = malloc(bytes);
+      if (desc_info->others.cpu_map)
+         memcpy(desc_info->others.cpu_map, lower_info->others[0].map, bytes);
    }
 
    assert(lower_info->dyn_ubos.count <=

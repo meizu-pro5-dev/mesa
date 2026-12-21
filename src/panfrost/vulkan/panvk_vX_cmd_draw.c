@@ -1101,6 +1101,12 @@ panvk_per_arch(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < bindingCount; i++) {
       VK_FROM_HANDLE(panvk_buffer, buffer, pBuffers[i]);
+#if PAN_ARCH == 5
+      if (buffer && buffer->v5_gpu_written)
+         cmdbuf->state.gfx.vb.v5_gpu_written_mask |= BITFIELD_BIT(firstBinding + i);
+      else
+         cmdbuf->state.gfx.vb.v5_gpu_written_mask &= ~BITFIELD_BIT(firstBinding + i);
+#endif
 
       if (buffer) {
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].address =

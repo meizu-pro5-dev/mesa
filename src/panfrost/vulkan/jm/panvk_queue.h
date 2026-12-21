@@ -19,6 +19,9 @@
 struct panvk_gpu_queue {
    struct vk_queue vk;
    uint32_t sync;
+#if PAN_ARCH == 5
+   uint32_t v5_vtc_sync;
+#endif
 };
 
 VK_DEFINE_HANDLE_CASTS(panvk_gpu_queue, vk.base, VkQueue, VK_OBJECT_TYPE_QUEUE)

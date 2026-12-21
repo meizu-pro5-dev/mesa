@@ -3156,6 +3156,7 @@ mir_ra(compiler_context *ctx)
    int iter_count = 1000;
 
    unsigned spill_count = DIV_ROUND_UP(ctx->info->tls_size, 16);
+   unsigned cliff8_remats = 0;
 
    mir_create_pipeline_registers(ctx);
 
@@ -3163,9 +3164,20 @@ mir_ra(compiler_context *ctx)
       if (spilled) {
          signed spill_node = mir_choose_spill_node(ctx, l);
          unsigned uniforms = ctx->info->push.count / 4;
+         midgard_instruction *c8_def = NULL;
+         midgard_block *c8_blk = NULL;
+         unsigned c8_uses = 0;
+         signed c8_node =
+            (!l->legacy && l->spill_class == REG_CLASS_WORK &&
+             uniforms == 16 && cliff8_remats < 4 && use_remat_ubo())
+               ? r22_pick_remat_ubo_node(ctx, l, 8, &c8_def, &c8_blk, &c8_uses)
+               : -1;
 
-         if (l->spill_class == REG_CLASS_WORK && uniforms > 8) {
-            mir_demote_uniforms(ctx, MAX2(uniforms - 4, 8));
+         if (c8_node >= 0) {
+            mir_remat_ubo_node(ctx, (unsigned)c8_node, c8_def, c8_blk);
+            cliff8_remats++;
+         } else if (l->spill_class == REG_CLASS_WORK && uniforms > 8) {
+            mir_demote_uniforms(ctx, MAX2(uniforms - 2, 8));
          } else if (spill_node == -1) {
             fprintf(stderr, "ERROR: Failed to choose spill node\n");
             lcra_free(l);

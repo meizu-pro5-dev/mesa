@@ -152,6 +152,7 @@ panvk_v5_emit_gpu_push_regs(struct panvk_cmd_buffer *cmd,
    }
 
    util_dynarray_append(&batch->jobs, job.cpu);
+   batch->v5_sync_prev_frag = true;
    unsigned jid = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
                                  false, false, 0, 0, &job, false);
    batch->tlsinfo.tls.size = MAX2(batch->tlsinfo.tls.size, shader->info.tls_size);

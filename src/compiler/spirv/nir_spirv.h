@@ -50,6 +50,7 @@ struct spirv_to_nir_options {
     * with 16-bit math.
     */
    bool mediump_16bit_alu;
+   bool mediump_16bit_no_int;
 
    /* When mediump_16bit_alu is set, determines whether ddx/ddy can be
     * performed in 16-bit math.

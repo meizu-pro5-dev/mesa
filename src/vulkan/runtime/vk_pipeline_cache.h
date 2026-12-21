@@ -163,6 +163,11 @@ struct vk_pipeline_cache {
    simple_mtx_t lock;
 
    struct set *object_cache;
+
+   uint64_t serial_gen;
+   uint64_t serial_cache_gen;
+   uint8_t *serial_cache_data;
+   size_t serial_cache_size;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(vk_pipeline_cache, base, VkPipelineCache,

@@ -67,6 +67,8 @@ struct panvk_batch {
 #if PAN_ARCH == 5
    uint64_t v5_bo_bits[64];
    struct util_dynarray v5_high_bos;
+   bool v5_sync_prev_frag;
+   struct panvk_priv_bo *v5_tiler_heap;
 #endif
 };
 

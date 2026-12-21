@@ -299,6 +299,22 @@ handle_glsl450_alu(struct vtn_builder *b, enum GLSLstd450 entrypoint,
 
    /* Collect the various SSA sources */
    unsigned num_inputs = count - 5;
+   if (mediump_16bit && b->options->mediump_16bit_no_int) {
+      if (glsl_get_base_type(dest_type) != GLSL_TYPE_FLOAT) {
+         mediump_16bit = false;
+      } else {
+         for (unsigned i = 0; i < num_inputs; i++) {
+            if (vtn_untyped_value(b, w[i + 5])->value_type ==
+                vtn_value_type_pointer)
+               continue;
+            if (glsl_get_base_type(vtn_ssa_value(b, w[i + 5])->type) !=
+                GLSL_TYPE_FLOAT) {
+               mediump_16bit = false;
+               break;
+            }
+         }
+      }
+   }
    nir_def *src[3] = { NULL, };
    for (unsigned i = 0; i < num_inputs; i++) {
       /* These are handled specially below */

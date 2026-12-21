@@ -611,6 +611,127 @@ midgard_nir_split_multiblock_comparisons(nir_shader *nir)
                                        nir_metadata_control_flow, NULL);
 }
 
+static bool
+midgard_can_cross_for_tex_coord_sink(const nir_instr *ins)
+{
+   if (ins->type == nir_instr_type_jump)
+      return false;
+   if (ins->type != nir_instr_type_intrinsic)
+      return true;
+   const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_uniform:
+   case nir_intrinsic_load_ubo:
+   case nir_intrinsic_load_input:
+   case nir_intrinsic_load_interpolated_input:
+   case nir_intrinsic_load_barycentric_pixel:
+   case nir_intrinsic_load_barycentric_centroid:
+   case nir_intrinsic_load_barycentric_sample:
+   case nir_intrinsic_load_frag_coord:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+midgard_is_pure_tex_coord_producer(const nir_instr *ins)
+{
+   if (ins->type == nir_instr_type_alu ||
+       ins->type == nir_instr_type_load_const)
+      return true;
+   if (ins->type == nir_instr_type_intrinsic) {
+      const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(ins);
+      return intr->intrinsic == nir_intrinsic_load_uniform;
+   }
+   return false;
+}
+
+static bool
+midgard_sink_single_use_coord_tree(nir_def *def, nir_instr *anchor,
+                                   unsigned max_orig_idx, unsigned depth)
+{
+   if (depth > 2 || !list_is_singular(&def->uses))
+      return false;
+
+   nir_instr *prod = nir_def_instr(def);
+   if (prod->block != anchor->block || prod->index >= max_orig_idx ||
+       !midgard_is_pure_tex_coord_producer(prod))
+      return false;
+
+   /* If already immediately before anchor, still sink its inputs! */
+   bool moved = false;
+   unsigned prod_orig_idx = prod->index;
+   if (nir_instr_next(prod) != anchor) {
+      for (nir_instr *mid = nir_instr_next(prod);
+           mid && mid != anchor; mid = nir_instr_next(mid)) {
+         if (!midgard_can_cross_for_tex_coord_sink(mid))
+            return false;
+      }
+      exec_node_remove(&prod->node);
+      exec_node_insert_node_before(&anchor->node, &prod->node);
+      moved = true;
+   }
+
+   if (prod->type == nir_instr_type_alu) {
+      nir_alu_instr *alu = nir_instr_as_alu(prod);
+      unsigned num_in = nir_op_infos[alu->op].num_inputs;
+      for (unsigned i = 0; i < num_in; i++) {
+         moved |= midgard_sink_single_use_coord_tree(
+            alu->src[i].src.ssa, prod, prod_orig_idx, depth + 1);
+      }
+   }
+
+   return moved;
+}
+
+static bool
+midgard_nir_sink_tex_coords(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT)
+      return false;
+
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      bool impl_progress = false;
+      nir_foreach_block(block, impl) {
+         unsigned idx = 0;
+         unsigned tex_count = 0;
+         nir_foreach_instr(instr, block) {
+            instr->index = idx++;
+            if (instr->type == nir_instr_type_tex)
+               tex_count++;
+         }
+         if (tex_count < 2)
+            continue;
+
+         nir_tex_instr **tex_list = malloc(tex_count * sizeof(*tex_list));
+         if (!tex_list)
+            continue;
+         unsigned t = 0;
+         nir_foreach_instr(instr, block) {
+            if (instr->type == nir_instr_type_tex)
+               tex_list[t++] = nir_instr_as_tex(instr);
+         }
+
+         for (unsigned i = 0; i < t; i++) {
+            nir_tex_instr *tex = tex_list[i];
+            int coord_idx = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+            if (coord_idx < 0)
+               continue;
+            impl_progress |= midgard_sink_single_use_coord_tree(
+               tex->src[coord_idx].src.ssa, &tex->instr, tex->instr.index, 0);
+         }
+         free(tex_list);
+      }
+      if (impl_progress) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   return progress;
+}
+
 static void
 optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_accum)
 {
@@ -709,12 +830,14 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_ac
    /* Backend scheduler is purely local, so do some global optimizations
     * to reduce register pressure. */
    nir_move_options move_all = nir_move_const_undef | nir_move_load_ubo |
+                               nir_move_load_uniform |
                                nir_move_load_input | nir_move_load_frag_coord |
                                nir_move_comparisons | nir_move_copies |
                                nir_move_load_ssbo;
 
    NIR_PASS(_, nir, nir_opt_sink, move_all);
    NIR_PASS(_, nir, nir_opt_move, move_all);
+   NIR_PASS(_, nir, midgard_nir_sink_tex_coords);
 
    /* Take us out of SSA */
    NIR_PASS(progress, nir, nir_convert_from_ssa, true, false);

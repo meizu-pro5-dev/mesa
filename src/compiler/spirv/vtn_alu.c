@@ -753,6 +753,20 @@ vtn_handle_alu(struct vtn_builder *b, SpvOp opcode,
 
    /* Collect the various SSA sources */
    const unsigned num_inputs = count - 3;
+   if (mediump_16bit && b->options->mediump_16bit_no_int) {
+      if (glsl_get_base_type(dest_type) != GLSL_TYPE_FLOAT ||
+          opcode == SpvOpBitcast || opcode == SpvOpSelect) {
+         mediump_16bit = false;
+      } else {
+         for (unsigned i = 0; i < num_inputs; i++) {
+            if (glsl_get_base_type(vtn_ssa_value(b, w[i + 3])->type) !=
+                GLSL_TYPE_FLOAT) {
+               mediump_16bit = false;
+               break;
+            }
+         }
+      }
+   }
    struct vtn_ssa_value *vtn_src[4] = { NULL, };
    for (unsigned i = 0; i < num_inputs; i++) {
       vtn_src[i] = vtn_ssa_value(b, w[i + 3]);

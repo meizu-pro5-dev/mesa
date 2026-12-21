@@ -4032,6 +4032,12 @@ vtn_handle_texture(struct vtn_builder *b, SpvOp opcode,
    if (dest_bitsize != 32) {
       def = nir_type_convert(&b->nb, def, instr->dest_type, dest_type,
                              nir_rounding_mode_undef);
+   } else if (b->options->mediump_16bit_alu &&
+              dest_type == nir_type_float32 && !is_sparse &&
+              !instr->is_shadow &&
+              vtn_has_decoration(b, vtn_untyped_value(b, w[2]),
+                                 SpvDecorationRelaxedPrecision)) {
+      def = nir_f2f32(&b->nb, nir_f2fmp(&b->nb, def));
    }
 
    if (is_sparse) {

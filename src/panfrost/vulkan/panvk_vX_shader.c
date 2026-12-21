@@ -367,12 +367,30 @@ panvk_get_nir_options(UNUSED struct vk_physical_device *vk_pdev,
       pan_arch(phys_dev->kmod.dev->props.gpu_id));
 }
 
+#if PAN_ARCH == 5
+static bool
+panvk_v5_fp16_mediump_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("PANVK_V5_NO_FP16_MEDIUMP");
+      cached = (env && env[0] == '1') ? 0 : 1;
+   }
+   return cached != 0;
+}
+#endif
+
 static struct spirv_to_nir_options
 panvk_get_spirv_options(UNUSED struct vk_physical_device *vk_pdev,
                         UNUSED mesa_shader_stage stage,
                         const struct vk_pipeline_robustness_state *rs)
 {
    return (struct spirv_to_nir_options){
+#if PAN_ARCH == 5
+      .mediump_16bit_alu =
+         (stage == MESA_SHADER_FRAGMENT) && panvk_v5_fp16_mediump_enabled(),
+      .mediump_16bit_no_int = true,
+#endif
       .ubo_addr_format = panvk_buffer_ubo_addr_format(rs->uniform_buffers),
       .ssbo_addr_format = panvk_buffer_ssbo_addr_format(rs->storage_buffers),
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
@@ -1000,6 +1018,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
    }
    pan_nir_lower_texture_late(nir, input.gpu_id);
 
+
    if (noperspective_varyings && nir->info.stage == MESA_SHADER_VERTEX) {
       NIR_PASS(_, nir, nir_inline_sysval,
                nir_intrinsic_load_noperspective_varyings_pan,
@@ -1374,6 +1393,8 @@ panvk_shader_variant_destroy(struct panvk_shader_variant *shader)
 #if PAN_ARCH < 9
    panvk_pool_free_mem(&shader->rsd);
    panvk_pool_free_mem(&shader->desc_info.others.map);
+   free(shader->desc_info.others.cpu_map);
+   shader->desc_info.others.cpu_map = NULL;
 #else
    if (shader->info.stage != MESA_SHADER_VERTEX) {
       panvk_pool_free_mem(&shader->spd);
@@ -1839,8 +1860,14 @@ shader_desc_info_deserialize(struct panvk_device *dev,
    }
 
    if (others_count) {
+      size_t bytes = others_count * sizeof(uint32_t);
+      shader->desc_info.others.cpu_map = malloc(bytes);
+      if (!shader->desc_info.others.cpu_map)
+         return panvk_error(shader, VK_ERROR_OUT_OF_HOST_MEMORY);
+      blob_copy_bytes(blob, shader->desc_info.others.cpu_map, bytes);
+
       struct panvk_pool_alloc_info alloc_info = {
-         .size = others_count * sizeof(uint32_t),
+         .size = bytes,
          .alignment = sizeof(uint32_t),
       };
       shader->desc_info.others.map =
@@ -1850,9 +1877,12 @@ shader_desc_info_deserialize(struct panvk_device *dev,
 
       panvk_priv_mem_write_array(shader->desc_info.others.map, 0, uint32_t,
                                  others_count, copy_table) {
-         blob_copy_bytes(blob, copy_table, others_count * sizeof(*copy_table));
+         memcpy(copy_table, shader->desc_info.others.cpu_map, bytes);
       }
    }
+#if PAN_ARCH == 5
+   shader->desc_info.v5_uab_ubo_mask = blob_read_uint32(blob);
+#endif
 #else
    shader->desc_info.dyn_bufs.count = blob_read_uint32(blob);
    blob_copy_bytes(blob, shader->desc_info.dyn_bufs.map,
@@ -2001,11 +2031,13 @@ shader_desc_info_serialize(struct blob *blob,
       others_count += shader->desc_info.others.count[i];
    }
 
-   /* No need to wrap this one in panvk_priv_mem_readback(), because the
-    * GPU is not supposed to touch it. */
-   blob_write_bytes(blob,
-                    panvk_priv_mem_host_addr(shader->desc_info.others.map),
-                    sizeof(uint32_t) * others_count);
+   const void *others_src = shader->desc_info.others.cpu_map
+                               ? (const void *)shader->desc_info.others.cpu_map
+                               : panvk_priv_mem_host_addr(shader->desc_info.others.map);
+   blob_write_bytes(blob, others_src, sizeof(uint32_t) * others_count);
+#if PAN_ARCH == 5
+   blob_write_uint32(blob, shader->desc_info.v5_uab_ubo_mask);
+#endif
 #else
    blob_write_uint32(blob, shader->desc_info.dyn_bufs.count);
    blob_write_bytes(blob, shader->desc_info.dyn_bufs.map,

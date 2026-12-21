@@ -216,10 +216,11 @@ mir_work_heuristic(compiler_context *ctx, struct mir_ubo_analysis *analysis)
     * failure to pack vector registers, load/store registers, texture
     * registers...), hence why this is a heuristic parameter */
 
-   if (pressure > 6)
+   if (pressure > 15)
       return 16;
 
-   /* If there's no chance of spilling, prioritize UBOs and thread count */
+   /* Prioritize 16 promoted uniforms (8 work regs = 2 threads); mir_ra()
+    * safely demotes uniforms in steps of 2 if 8 work regs don't suffice. */
 
    return 8;
 }

@@ -379,6 +379,7 @@ struct panvk_shader_desc_info {
    } dyn_ssbos;
    struct {
       struct panvk_priv_mem map;
+      uint32_t *cpu_map;
       uint32_t count[PANVK_BIFROST_DESC_TABLE_COUNT];
    } others;
 #if PAN_ARCH == 5

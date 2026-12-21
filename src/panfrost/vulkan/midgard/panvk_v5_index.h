@@ -278,6 +278,7 @@ panvk_v5_prepare_index_expansion(struct panvk_cmd_buffer *cmd,
    }
 
    util_dynarray_append(&batch->jobs, job.cpu);
+   batch->v5_sync_prev_frag = true;
    draw->v5_index_job_id = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
                                           false, false, 0, 0, &job, false);
    batch->tlsinfo.tls.size = MAX2(batch->tlsinfo.tls.size, shader->info.tls_size);

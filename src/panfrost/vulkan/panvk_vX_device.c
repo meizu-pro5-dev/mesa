@@ -500,7 +500,17 @@ panvk_per_arch(create_device)(struct panvk_physical_device *physical_device,
    }
 #endif
 
-#if PAN_ARCH <= 9
+#if PAN_ARCH == 5
+   for (unsigned s = 0; s < ARRAY_SIZE(device->v5_tiler_heaps); s++) {
+      result = panvk_priv_bo_create(
+         device, 32 * 1024 * 1024,
+         PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
+         VK_SYSTEM_ALLOCATION_SCOPE_DEVICE, &device->v5_tiler_heaps[s]);
+      if (result != VK_SUCCESS)
+         goto err_free_priv_bos;
+   }
+   device->tiler_heap = device->v5_tiler_heaps[0];
+#elif PAN_ARCH <= 9
    result = panvk_priv_bo_create(
       device, 128 * 1024 * 1024,
       PAN_KMOD_BO_FLAG_NO_MMAP | PAN_KMOD_BO_FLAG_ALLOC_ON_FAULT,
@@ -640,7 +650,13 @@ err_free_priv_bos:
    panvk_priv_bo_unref(device->tiler_oom.handlers_bo);
    panvk_priv_bo_unref(device->sample_positions);
    panvk_priv_bo_unref(device->indirect_varying_buffer);
+#if PAN_ARCH == 5
+   for (unsigned s = 0; s < ARRAY_SIZE(device->v5_tiler_heaps); s++)
+      panvk_priv_bo_unref(device->v5_tiler_heaps[s]);
+   device->tiler_heap = NULL;
+#else
    panvk_priv_bo_unref(device->tiler_heap);
+#endif
    panvk_device_cleanup_mempools(device);
    vk_free(&device->vk.alloc, device->dump_region_size);
 err_free_heaps:
@@ -699,7 +715,13 @@ panvk_per_arch(destroy_device)(struct panvk_device *device,
    panvk_priv_bo_unref(device->printf.bo);
    panvk_priv_bo_unref(device->tiler_oom.handlers_bo);
    panvk_priv_bo_unref(device->indirect_varying_buffer);
+#if PAN_ARCH == 5
+   for (unsigned s = 0; s < ARRAY_SIZE(device->v5_tiler_heaps); s++)
+      panvk_priv_bo_unref(device->v5_tiler_heaps[s]);
+   device->tiler_heap = NULL;
+#else
    panvk_priv_bo_unref(device->tiler_heap);
+#endif
    panvk_priv_bo_unref(device->sample_positions);
    panvk_device_cleanup_mempools(device);
    vk_free(&device->vk.alloc, device->dump_region_size);

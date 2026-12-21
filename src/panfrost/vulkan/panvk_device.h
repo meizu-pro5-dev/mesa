@@ -76,6 +76,8 @@ struct panvk_device {
    uint32_t resident_bo_count;
 
    struct panvk_priv_bo *tiler_heap;
+   struct panvk_priv_bo *v5_tiler_heaps[4];
+   uint32_t v5_tiler_heap_idx;
    struct panvk_priv_bo *indirect_varying_buffer;
    struct panvk_priv_bo *sample_positions;
 

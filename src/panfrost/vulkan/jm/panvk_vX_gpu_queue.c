@@ -68,11 +68,8 @@ panvk_queue_submit_batch(struct panvk_gpu_queue *queue,
       /* We don't keep track of BO <-> job relationship, so let's just flush the
        * whole desc pool for now. */
       panvk_pool_flush_maps(&cmdbuf->desc_pool);
+      pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
    }
-
-   /* Flush pending synchronization requests before submitting the job, to
-    * make sure things are GPU-visible. */
-   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
 
    if (batch->vtc_jc.first_job) {
       struct drm_panfrost_submit submit = {
@@ -256,6 +253,13 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
       semaphores[i + 1] = syncobj->syncobj;
    }
 
+   /* Flush pending BO map syncs once before submitting all batches. */
+   pan_kmod_flush_bo_map_syncs(dev->kmod.dev);
+   bool first_hw_batch = true;
+#if PAN_ARCH == 5
+   bool vtc_ahead = false;
+#endif
+
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
@@ -277,7 +281,15 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
       base_raw_n += panvk_pool_num_bos(&cmdbuf->tls_pool);
       base_raw[base_raw_n++] = pan_kmod_bo_handle(dev->sample_positions->bo);
       for (uint32_t i = 0; i < resident->count; i++) {
-         if (resident->bos[i] != dev->tiler_heap->bo &&
+         bool is_th = (resident->bos[i] == dev->tiler_heap->bo);
+#if PAN_ARCH == 5
+         for (unsigned s = 0; !is_th && s < ARRAY_SIZE(dev->v5_tiler_heaps); s++) {
+            if (dev->v5_tiler_heaps[s] &&
+                resident->bos[i] == dev->v5_tiler_heaps[s]->bo)
+               is_th = true;
+         }
+#endif
+         if (!is_th &&
              (!dev->indirect_varying_buffer ||
               resident->bos[i] != dev->indirect_varying_buffer->bo))
             base_raw[base_raw_n++] = pan_kmod_bo_handle(resident->bos[i]);
@@ -356,8 +368,15 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
             extra[n_extra++] = pan_kmod_bo_handle(batch->blit.src);
          if (batch->blit.dst)
             extra[n_extra++] = pan_kmod_bo_handle(batch->blit.dst);
-         if (batch->vtc_jc.first_tiler)
+         if (batch->vtc_jc.first_tiler) {
+#if PAN_ARCH == 5
+            struct panvk_priv_bo *th =
+               batch->v5_tiler_heap ? batch->v5_tiler_heap : dev->tiler_heap;
+            extra[n_extra++] = pan_kmod_bo_handle(th->bo);
+#else
             extra[n_extra++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
+#endif
+         }
 
          for (unsigned x = 0; x < n_extra; x++) {
             uint32_t h = extra[x];
@@ -383,14 +402,71 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
          unsigned nr_in_fences = 0;
          unsigned max_wait_event_syncobjs = util_dynarray_num_elements(
             &batch->event_ops, struct panvk_cmd_event_op);
+         unsigned base_sem_cnt = first_hw_batch ? nr_semaphores : 1;
          uint32_t in_fences[nr_semaphores + max_wait_event_syncobjs];
-         memcpy(in_fences, semaphores, nr_semaphores * sizeof(*in_fences));
-         nr_in_fences += nr_semaphores;
+         memcpy(in_fences, semaphores, base_sem_cnt * sizeof(*in_fences));
+         nr_in_fences += base_sem_cnt;
 
          panvk_add_wait_event_syncobjs(batch, in_fences, &nr_in_fences);
 
+#if PAN_ARCH == 5
+         bool pure_bifurcated =
+            !PANVK_DEBUG(TRACE) && !PANVK_DEBUG(SYNC) &&
+            !batch->issued && !batch->v5_sync_prev_frag &&
+            max_wait_event_syncobjs == 0 && !batch->blit.src &&
+            batch->vtc_jc.first_job && batch->frag_jc.first_job;
+         if (pure_bifurcated) {
+            uint32_t *vtc_in = vtc_ahead ? &queue->v5_vtc_sync : in_fences;
+            unsigned vtc_in_n = vtc_ahead ? 1 : nr_in_fences;
+            struct drm_panfrost_submit vtc_sub = {
+               .bo_handles = (uintptr_t)bos,
+               .bo_handle_count = nr_bos,
+               .in_syncs = (uintptr_t)vtc_in,
+               .in_sync_count = vtc_in_n,
+               .out_sync = queue->v5_vtc_sync,
+               .jc = batch->vtc_jc.first_job,
+            };
+            ASSERTED int vret =
+               pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &vtc_sub);
+            assert(!vret);
+            vtc_ahead = true;
+
+            uint32_t frag_in[nr_in_fences + 1];
+            memcpy(frag_in, in_fences, nr_in_fences * sizeof(uint32_t));
+            frag_in[nr_in_fences] = queue->v5_vtc_sync;
+            struct drm_panfrost_submit frag_sub = {
+               .bo_handles = (uintptr_t)bos,
+               .bo_handle_count = nr_bos,
+               .in_syncs = (uintptr_t)frag_in,
+               .in_sync_count = nr_in_fences + 1,
+               .out_sync = queue->sync,
+               .jc = batch->frag_jc.first_job,
+               .requirements = PANFROST_JD_REQ_FS,
+            };
+            ASSERTED int fret =
+               pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_PANFROST_SUBMIT, &frag_sub);
+            assert(!fret);
+            batch->issued = true;
+         } else {
+            uint32_t sync_fences[nr_in_fences + 1];
+            uint32_t *use_fences = in_fences;
+            unsigned use_nr = nr_in_fences;
+            if (vtc_ahead) {
+               memcpy(sync_fences, in_fences, nr_in_fences * sizeof(uint32_t));
+               sync_fences[nr_in_fences] = queue->v5_vtc_sync;
+               use_fences = sync_fences;
+               use_nr = nr_in_fences + 1;
+               vtc_ahead = false;
+            }
+            panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos,
+                                     use_fences, use_nr);
+         }
+#else
          panvk_queue_submit_batch(queue, cmdbuf, batch, bos, nr_bos, in_fences,
                                   nr_in_fences);
+#endif
+         if (batch->vtc_jc.first_job || batch->frag_jc.first_job)
+            first_hw_batch = false;
 
          panvk_signal_event_syncobjs(queue, batch);
       }
@@ -456,6 +532,15 @@ panvk_per_arch(create_gpu_queue)(struct panvk_device *device,
       result = panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
       goto err_finish_queue;
    }
+#if PAN_ARCH == 5
+   ret = drmSyncobjCreate(device->drm_fd, DRM_SYNCOBJ_CREATE_SIGNALED,
+                          &queue->v5_vtc_sync);
+   if (ret) {
+      drmSyncobjDestroy(device->drm_fd, queue->sync);
+      result = panvk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+      goto err_finish_queue;
+   }
+#endif
 
    queue->vk.driver_submit = panvk_per_arch(gpu_queue_submit);
    *out_queue = &queue->vk;
@@ -475,6 +560,9 @@ void panvk_per_arch(destroy_gpu_queue)(struct vk_queue *vk_queue)
    struct panvk_device *dev = to_panvk_device(vk_queue->base.device);
 
    vk_queue_finish(&queue->vk);
+#if PAN_ARCH == 5
+   drmSyncobjDestroy(dev->drm_fd, queue->v5_vtc_sync);
+#endif
    drmSyncobjDestroy(dev->drm_fd, queue->sync);
    vk_free(&dev->vk.alloc, queue);
 }

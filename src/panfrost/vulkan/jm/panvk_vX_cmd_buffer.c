@@ -349,8 +349,14 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
    batch->tiler.ctx.midgard.no_hierarchical_tiling = !hierarchy;
    batch->tiler.ctx.midgard.vertex_count = vertex_count;
    batch->tiler.ctx.midgard.disable = !draws;
-   batch->tiler.ctx.midgard.heap.start = dev->tiler_heap->addr.dev;
-   batch->tiler.ctx.midgard.heap.size = pan_kmod_bo_size(dev->tiler_heap->bo);
+   struct panvk_priv_bo *th = dev->tiler_heap;
+   if (draws && dev->v5_tiler_heaps[0]) {
+      uint32_t slot = (p_atomic_inc_return(&dev->v5_tiler_heap_idx) - 1u) & 3u;
+      th = dev->v5_tiler_heaps[slot];
+   }
+   batch->v5_tiler_heap = th;
+   batch->tiler.ctx.midgard.heap.start = th->addr.dev;
+   batch->tiler.ctx.midgard.heap.size = pan_kmod_bo_size(th->bo);
    if (draws) {
       struct pan_ptr job = panvk_cmd_alloc_desc(cmdbuf, WRITE_VALUE_JOB);
       if (!job.gpu)

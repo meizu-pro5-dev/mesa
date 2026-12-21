@@ -2072,7 +2072,52 @@ vk_create_graphics_pipeline(struct vk_device *device,
          }
       }
    } else {
-      for (uint32_t i = 0; i < pCreateInfo->stageCount; i++) {
+      bool fast_binary_hit = false;
+      if (!compile_info.retain_precomp && cache != NULL &&
+          compile_info.stage_count > 0) {
+         bool all_found = true;
+         bool all_hits = true;
+         struct vk_shader *found_shaders[MESA_VK_MAX_GRAPHICS_PIPELINE_STAGES] = {0};
+         for (uint32_t s = 0; s < compile_info.stage_count; s++) {
+            struct vk_pipeline_stage *pstage = &compile_info.stages[s];
+            if (pstage->imported || pstage->shader != NULL)
+               continue;
+            bool hit = false;
+            struct vk_pipeline_cache_object *cobj =
+               vk_pipeline_cache_lookup_object(cache, &pstage->shader_key,
+                                               sizeof(pstage->shader_key),
+                                               &pipeline_shader_cache_ops, &hit);
+            if (cobj != NULL) {
+               found_shaders[s] = vk_shader_from_cache_obj(cobj);
+               if (!hit)
+                  all_hits = false;
+            } else {
+               all_found = false;
+               break;
+            }
+         }
+         if (all_found) {
+            for (uint32_t s = 0; s < compile_info.stage_count; s++) {
+               struct vk_pipeline_stage *pstage = &compile_info.stages[s];
+               if (found_shaders[s])
+                  pstage->shader = found_shaders[s];
+               stage_feedbacks[pstage->stage].flags |=
+                  VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT;
+               if (all_hits && cache != device->mem_cache) {
+                  stage_feedbacks[pstage->stage].flags |=
+                     VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT;
+               }
+            }
+            fast_binary_hit = true;
+         } else {
+            for (uint32_t s = 0; s < compile_info.stage_count; s++) {
+               if (found_shaders[s])
+                  vk_shader_unref(device, found_shaders[s]);
+            }
+         }
+      }
+
+      for (uint32_t i = 0; !fast_binary_hit && i < pCreateInfo->stageCount; i++) {
          const VkPipelineShaderStageCreateInfo *stage_info =
             &pCreateInfo->pStages[i];
 

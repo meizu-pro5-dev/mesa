@@ -203,6 +203,7 @@ struct panvk_cmd_graphics_state {
    struct {
       struct panvk_attrib_buf bufs[MAX_VBS];
       unsigned count;
+      uint32_t v5_gpu_written_mask;
    } vb;
 
 #if PAN_ARCH >= 10

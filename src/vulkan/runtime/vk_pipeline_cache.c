@@ -171,6 +171,8 @@ vk_pipeline_cache_remove_object(struct vk_pipeline_cache *cache,
       if (!cache->weak_ref)
          vk_pipeline_cache_object_unref(cache->base.device, object);
 
+      if (object->ops->serialize != NULL)
+         cache->serial_gen++;
       _mesa_set_remove(cache->object_cache, entry);
    }
 }
@@ -319,6 +321,8 @@ vk_pipeline_cache_insert_object(struct vk_pipeline_cache *cache,
       result = vk_pipeline_cache_object_ref((void *)entry->key);
    } else {
       result = object;
+      if (object->ops->serialize != NULL)
+         cache->serial_gen++;
       if (!cache->weak_ref)
          vk_pipeline_cache_object_ref(result);
       else
@@ -652,6 +656,7 @@ vk_pipeline_cache_create(struct vk_device *device,
    memcpy(cache->header.uuid, pdevice_props.pipelineCacheUUID, VK_UUID_SIZE);
 
    simple_mtx_init(&cache->lock, mtx_plain);
+   cache->serial_gen = 1;
 
    if (info->force_enable ||
        debug_get_bool_option("VK_ENABLE_PIPELINE_CACHE", true)) {
@@ -681,6 +686,7 @@ vk_pipeline_cache_destroy(struct vk_pipeline_cache *cache,
       }
       _mesa_set_destroy(cache->object_cache, NULL);
    }
+   free(cache->serial_cache_data);
    simple_mtx_destroy(&cache->lock);
    vk_object_free(cache->base.device, pAllocator, cache);
 }
@@ -730,77 +736,79 @@ vk_common_GetPipelineCacheData(VkDevice _device,
    VK_FROM_HANDLE(vk_device, device, _device);
    VK_FROM_HANDLE(vk_pipeline_cache, cache, pipelineCache);
 
-   struct blob blob;
-   if (pData) {
-      blob_init_fixed(&blob, pData, *pDataSize);
-   } else {
-      blob_init_fixed(&blob, NULL, SIZE_MAX);
-   }
-
-   blob_write_bytes(&blob, &cache->header, sizeof(cache->header));
-
-   uint32_t count = 0;
-   intptr_t count_offset = blob_reserve_uint32(&blob);
-   if (count_offset < 0) {
+   const size_t min_hdr = sizeof(cache->header) + sizeof(uint32_t);
+   if (pData && *pDataSize < min_hdr) {
       *pDataSize = 0;
-      blob_finish(&blob);
       return VK_INCOMPLETE;
    }
 
    vk_pipeline_cache_lock(cache);
 
-   VkResult result = VK_SUCCESS;
-   if (cache->object_cache != NULL) {
-      set_foreach(cache->object_cache, entry) {
-         struct vk_pipeline_cache_object *object = (void *)entry->key;
+   if (!cache->serial_cache_data ||
+       cache->serial_cache_gen != cache->serial_gen) {
+      struct blob mem_blob;
+      blob_init(&mem_blob);
+      blob_write_bytes(&mem_blob, &cache->header, sizeof(cache->header));
+      uint32_t count = 0;
+      intptr_t count_offset = blob_reserve_uint32(&mem_blob);
 
-         if (object->ops->serialize == NULL)
-            continue;
+      if (count_offset >= 0 && cache->object_cache != NULL) {
+         set_foreach(cache->object_cache, entry) {
+            struct vk_pipeline_cache_object *object = (void *)entry->key;
+            if (object->ops->serialize == NULL)
+               continue;
 
-         size_t blob_size_save = blob.size;
+            size_t blob_size_save = mem_blob.size;
+            int32_t type = find_type_for_ops(device->physical, object->ops);
+            blob_write_uint32(&mem_blob, type);
+            blob_write_uint32(&mem_blob, object->key_size);
+            intptr_t data_size_resv = blob_reserve_uint32(&mem_blob);
+            blob_write_bytes(&mem_blob, object->key_data, object->key_size);
 
-         int32_t type = find_type_for_ops(device->physical, object->ops);
-         blob_write_uint32(&blob, type);
-         blob_write_uint32(&blob, object->key_size);
-         intptr_t data_size_resv = blob_reserve_uint32(&blob);
-         blob_write_bytes(&blob, object->key_data, object->key_size);
-
-         if (!blob_align(&blob, VK_PIPELINE_CACHE_BLOB_ALIGN)) {
-            result = VK_INCOMPLETE;
-            break;
-         }
-
-         uint32_t data_size;
-         if (!vk_pipeline_cache_object_serialize(cache, object,
-                                                 &blob, &data_size)) {
-            blob.size = blob_size_save;
-            if (blob.out_of_memory) {
-               result = VK_INCOMPLETE;
+            if (!blob_align(&mem_blob, VK_PIPELINE_CACHE_BLOB_ALIGN)) {
+               mem_blob.size = blob_size_save;
                break;
             }
 
-            /* Failed for some other reason; keep going */
-            continue;
+            uint32_t data_size;
+            if (!vk_pipeline_cache_object_serialize(cache, object,
+                                                    &mem_blob, &data_size)) {
+               mem_blob.size = blob_size_save;
+               if (mem_blob.out_of_memory)
+                  break;
+               continue;
+            }
+
+            blob_overwrite_uint32(&mem_blob, data_size_resv, data_size);
+            count++;
          }
+         blob_overwrite_uint32(&mem_blob, count_offset, count);
+      }
 
-         /* vk_pipeline_cache_object_serialize should have failed */
-         assert(!blob.out_of_memory);
-
-         assert(data_size_resv >= 0);
-         blob_overwrite_uint32(&blob, data_size_resv, data_size);
-
-         count++;
+      if (!mem_blob.out_of_memory) {
+         free(cache->serial_cache_data);
+         blob_finish_get_buffer(&mem_blob, (void **)&cache->serial_cache_data,
+                                &cache->serial_cache_size);
+         cache->serial_cache_gen = cache->serial_gen;
+      } else {
+         blob_finish(&mem_blob);
+         vk_pipeline_cache_unlock(cache);
+         return VK_ERROR_OUT_OF_HOST_MEMORY;
       }
    }
 
+   VkResult result = VK_SUCCESS;
+   if (!pData) {
+      *pDataSize = cache->serial_cache_size;
+   } else if (*pDataSize < cache->serial_cache_size) {
+      memcpy(pData, cache->serial_cache_data, *pDataSize);
+      result = VK_INCOMPLETE;
+   } else {
+      memcpy(pData, cache->serial_cache_data, cache->serial_cache_size);
+      *pDataSize = cache->serial_cache_size;
+   }
+
    vk_pipeline_cache_unlock(cache);
-
-   blob_overwrite_uint32(&blob, count_offset, count);
-
-   *pDataSize = blob.size;
-
-   blob_finish(&blob);
-
    return result;
 }
 
@@ -854,6 +862,8 @@ vk_common_MergePipelineCaches(VkDevice _device,
          } else {
             /* We inserted src_object in dst so it needs a reference */
             assert(dst_entry->key == (const void *)src_object);
+            if (src_object->ops->serialize != NULL)
+               dst->serial_gen++;
             vk_pipeline_cache_object_ref(src_object);
          }
       }

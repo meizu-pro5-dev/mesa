@@ -68,8 +68,7 @@ panvk_image_can_use_afbc(
           vk_format_is_depth_or_stencil(fmt) ||
           type != VK_IMAGE_TYPE_2D ||
           tiling != VK_IMAGE_TILING_OPTIMAL ||
-          (flags & (VK_IMAGE_CREATE_ALIAS_BIT |
-                    VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)))
+          (flags & VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT))
          return false;
    }
 
@@ -272,8 +271,7 @@ panvk_image_can_use_mod(struct panvk_image *image,
              image->vk.array_layers != 1 ||
              image->vk.extent.width < 16 || image->vk.extent.height < 16 ||
              image->vk.external_handle_types != 0 ||
-             (iusage && (iusage->wsi || iusage->legacy_scanout)) ||
-             (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+             (iusage && (iusage->wsi || iusage->legacy_scanout)))
             return false;
       }
 
@@ -805,8 +803,10 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
        image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
        image->plane_count == 1 &&
        (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+       !(image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
        !(image->vk.usage & (VK_IMAGE_USAGE_STORAGE_BIT |
-                            VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)) &&
+                            VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT |
+                            VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT)) &&
        vk_format_is_color(image->vk.format) &&
        vk_format_get_blocksize(image->vk.format) <= 4 &&
        image->vk.extent.width >= 64 && image->vk.extent.height >= 64) {
@@ -1397,6 +1397,8 @@ panvk_image_bind(struct panvk_device *dev,
    if (image->v5_crc_state)
       image->v5_crc_state->valid = false;
    if (drm_is_afbc(image->vk.drm_format_mod) && image->plane_count == 1 &&
+       !(image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+       !(image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
        mem->addr.host) {
       uint64_t hdr_sz =
          image->planes[0].plane.layout.slices[0].afbc.header.surface_size_B;

@@ -905,14 +905,19 @@ panvk_per_arch(cmd_transition_image_layout)(
        barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_FOREIGN_EXT) {
       img->v5_crc_state->valid = false;
    }
-   if (img && drm_is_afbc(img->vk.drm_format_mod) &&
-       !img->v5_afbc_initialized &&
-       barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
-       barrier->newLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
-       barrier->newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
-       !cmd->cur_batch) {
-      panvk_v5_ensure_afbc_init(cmd, img);
-      return;
+   if (img && drm_is_afbc(img->vk.drm_format_mod)) {
+      if ((img->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT) &&
+          barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+         img->v5_afbc_initialized = false;
+      }
+      if (!img->v5_afbc_initialized &&
+          barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+          barrier->newLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+          barrier->newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+          !cmd->cur_batch) {
+         panvk_v5_ensure_afbc_init(cmd, img);
+         return;
+      }
    }
 #endif
    struct panvk_image_layout_transition_handler handler =
