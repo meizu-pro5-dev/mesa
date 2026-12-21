@@ -41,6 +41,9 @@ struct lower_desc_info {
    struct lower_desc_map dyn_ubos;
    struct lower_desc_map dyn_ssbos;
    struct lower_desc_map others[PANVK_BIFROST_DESC_TABLE_COUNT];
+#if PAN_ARCH == 5
+   uint32_t v5_uab_ubo_mask;
+#endif
 #else
    uint32_t dummy_sampler_handle;
    uint32_t dyn_bufs_start;
@@ -1087,8 +1090,18 @@ fill_copy_descs_for_binding(struct lower_desc_ctx *ctx, unsigned set,
          binding_layout, sampler_subdesc ? VK_DESCRIPTOR_TYPE_SAMPLER
                                          : VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
 
-      for (uint32_t j = 0; j < desc_array_stride; j++)
+#if PAN_ARCH == 5
+      const bool mark_uab_ubo =
+         map == &ctx->desc_info.others[PANVK_BIFROST_DESC_TABLE_UBO] &&
+         (binding_layout->flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT);
+#endif
+      for (uint32_t j = 0; j < desc_array_stride; j++) {
+#if PAN_ARCH == 5
+         if (mark_uab_ubo && map->count < 32)
+            ctx->desc_info.v5_uab_ubo_mask |= BITFIELD_BIT(map->count);
+#endif
          map->map[map->count++] = COPY_DESC_HANDLE(set, src_idx + j);
+      }
    }
 
    return first_entry;
@@ -1314,6 +1327,9 @@ upload_shader_desc_info(struct panvk_device *dev,
 #endif
 
    desc_info->used_set_mask = lower_info->used_set_mask;
+#if PAN_ARCH == 5
+   desc_info->v5_uab_ubo_mask = lower_info->v5_uab_ubo_mask;
+#endif
 }
 
 void

@@ -30,9 +30,14 @@ VkResult panvk_device_snapshot_bos(struct panvk_device *dev,
                                    struct panvk_bo_snapshot *snapshot);
 void panvk_device_finish_bo_snapshot(struct panvk_device *dev,
                                      struct panvk_bo_snapshot *snapshot);
+struct panvk_batch;
 void panvk_v5_cmd_add_bo(struct panvk_cmd_buffer *cmdbuf,
                          struct pan_kmod_bo *bo);
-void panvk_v5_cmd_add_desc_set(struct panvk_cmd_buffer *cmdbuf,
-                               const struct panvk_descriptor_set *set);
+void panvk_v5_batch_add_bo(struct panvk_cmd_buffer *cmdbuf,
+                           struct panvk_batch *batch,
+                           struct pan_kmod_bo *bo);
+void panvk_v5_batch_add_desc_set(struct panvk_cmd_buffer *cmdbuf,
+                                 struct panvk_batch *batch,
+                                 const struct panvk_descriptor_set *set);
 
 #endif

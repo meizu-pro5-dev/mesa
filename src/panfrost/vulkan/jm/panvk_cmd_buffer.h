@@ -42,8 +42,8 @@ struct panvk_batch {
       uint32_t desc_stride;
       uint32_t bo_count;
 
-      /* One slot per color, two more slots for the depth/stencil buffers. */
-      struct pan_kmod_bo *bos[MAX_RTS + 2];
+      /* Slots for color, MSAA resolve targets, and depth/stencil buffers. */
+      struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + MAX_RTS + 4];
       uint32_t layer_count;
    } fb;
    struct {
@@ -64,6 +64,10 @@ struct panvk_batch {
    struct pan_tls_info tlsinfo;
    unsigned wls_total_size;
    bool issued;
+#if PAN_ARCH == 5
+   uint64_t v5_bo_bits[64];
+   struct util_dynarray v5_high_bos;
+#endif
 };
 
 enum panvk_cmd_event_op_type {
@@ -88,16 +92,23 @@ struct panvk_cmd_buffer {
    struct panvk_batch *cur_batch;
 #if PAN_ARCH == 5
    struct util_dynarray v5_bos;
-   struct util_dynarray v5_desc_sets;
+   uint64_t v5_bo_bits[64];
+   uint64_t v5_pending_bo_bits[64];
+   uint64_t v5_meta_bo_bits[64];
+   uint32_t v5_meta_depth;
+   bool v5_one_time_submit;
+   const struct panvk_batch *v5_last_gfx_batch;
+   uint32_t v5_last_gfx_set_mask;
+   const struct panvk_batch *v5_last_cs_batch;
+   uint32_t v5_last_cs_set_mask;
    struct {
       uint64_t ib_addr;
       uint32_t count;
       uint8_t index_size;
       uint32_t min_idx;
       uint32_t max_idx;
-   } v5_ib_cache[16];
-   uint8_t v5_ib_cache_count;
-   uint8_t v5_ib_cache_next;
+   } v5_ib_cache[32];
+   uint32_t v5_ib_cache_valid;
 #endif
 
    struct {

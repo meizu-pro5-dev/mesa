@@ -106,9 +106,19 @@ cmd_dispatch(struct panvk_cmd_buffer *cmdbuf, struct panvk_dispatch_info *info)
    if (result != VK_SUCCESS)
       return;
 
-   if (compute_state_dirty(cmdbuf, CS) ||
+#if PAN_ARCH == 5
+   if (batch != cmdbuf->v5_last_cs_batch ||
        compute_state_dirty(cmdbuf, DESC_STATE) ||
-       (PAN_ARCH == 5 && compute_state_dirty(cmdbuf, PUSH_UNIFORMS))) {
+       (cs->desc_info.used_set_mask & ~cmdbuf->v5_last_cs_set_mask)) {
+      uint32_t smask = cs->desc_info.used_set_mask;
+      u_foreach_bit(s, smask)
+         panvk_v5_batch_add_desc_set(cmdbuf, batch, desc_state->sets[s]);
+      cmdbuf->v5_last_cs_batch = batch;
+      cmdbuf->v5_last_cs_set_mask = smask;
+   }
+#endif
+   if (compute_state_dirty(cmdbuf, CS) ||
+       compute_state_dirty(cmdbuf, DESC_STATE)) {
       result = panvk_per_arch(cmd_prepare_dyn_ssbos)(cmdbuf, desc_state, cs,
                                                      cs_desc_state);
       if (result != VK_SUCCESS)

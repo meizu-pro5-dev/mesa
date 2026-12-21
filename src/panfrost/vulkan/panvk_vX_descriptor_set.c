@@ -66,6 +66,10 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
    uint32_t offset_B = desc_offset + index * PANVK_DESCRIPTOR_SIZE;
 
    memcpy((char *)set->descs.host + offset_B, desc_data, desc_size);
+#if PAN_ARCH == 5
+   if (set->v5_descs_shadow && set->v5_descs_shadow != set->descs.host)
+      memcpy((char *)set->v5_descs_shadow + offset_B, desc_data, desc_size);
+#endif
 
    set->descs.dirty_min = MIN2(set->descs.dirty_min, offset_B);
    set->descs.dirty_max = MAX2(set->descs.dirty_max, offset_B + desc_size);
@@ -85,18 +89,13 @@ v5_set_desc_bo(struct panvk_descriptor_set *set, uint32_t binding,
                uint32_t elem, struct panvk_subdesc_info subdesc,
                struct pan_kmod_bo *bo)
 {
-   if (set->v5_push_cmd) {
-      if (bo)
-         panvk_v5_cmd_add_bo(set->v5_push_cmd, bo);
-      return;
-   }
-   if (!set->v5_bos)
-      return;
    const struct panvk_descriptor_set_binding_layout *binding_layout =
       &set->layout->bindings[binding];
    uint32_t index = panvk_get_desc_index(binding_layout, elem, subdesc);
-   if (index < set->desc_count)
+   if (set->v5_bos && index < set->desc_count)
       set->v5_bos[index] = bo;
+   if (!bo && set->v5_ubos && index < set->desc_count)
+      memset(&set->v5_ubos[index], 0, sizeof(set->v5_ubos[index]));
 }
 #endif
 
@@ -247,6 +246,18 @@ write_buffer_desc(struct panvk_descriptor_set *set,
       uint32_t ubo_entries = DIV_ROUND_UP(range, 16);
 #if PAN_ARCH == 5
       ubo_entries = CLAMP(ubo_entries, 1u, 4096u);
+      if (set->v5_ubos) {
+         const struct panvk_descriptor_set_binding_layout *bl =
+            &set->layout->bindings[binding];
+         uint32_t u_idx = panvk_get_desc_index(bl, elem, NO_SUBDESC);
+         if (u_idx < set->desc_count) {
+            set->v5_ubos[u_idx] = (struct panvk_v5_ubo_info){
+               .buf = buffer,
+               .offset = info->offset,
+               .size = range,
+            };
+         }
+      }
 #endif
       pan_pack(&padded_desc.ubo, UNIFORM_BUFFER, cfg) {
          cfg.pointer = panvk_buffer_gpu_ptr(buffer, info->offset);
@@ -274,8 +285,12 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
    /* Default to memory sink (OOB address) */
    uint64_t dev_addr = 0x8ull << 60;
    uint64_t range = 0;
+   const struct panvk_descriptor_set_binding_layout *binding_layout =
+      &set->layout->bindings[binding];
 #if PAN_ARCH == 5
    struct pan_kmod_bo *bo = NULL;
+   struct panvk_buffer *ubo_buf = NULL;
+   uint64_t ubo_off = 0;
 #endif
 
    if (info->buffer != VK_NULL_HANDLE) {
@@ -284,13 +299,19 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
       dev_addr = panvk_buffer_gpu_ptr(buffer, info->offset);
       range = panvk_buffer_range(buffer, info->offset, info->range);
 #if PAN_ARCH == 5
-      buffer->v5_gpu_written = true;
+      if (binding_layout->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC) {
+         buffer->v5_gpu_written = true;
+         free(buffer->v5_ib_shadow);
+         buffer->v5_ib_shadow = NULL;
+         buffer->v5_ib_shadow_size = 0;
+      } else if (binding_layout->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC) {
+         ubo_buf = buffer;
+         ubo_off = info->offset;
+      }
       bo = buffer->bo;
 #endif
    }
 
-   const struct panvk_descriptor_set_binding_layout *binding_layout =
-      &set->layout->bindings[binding];
    uint32_t dyn_buf_idx = binding_layout->desc_idx + elem;
 
    assert(range <= UINT32_MAX);
@@ -300,8 +321,8 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
    set->dyn_bufs[dyn_buf_idx].size = range;
 #if PAN_ARCH == 5
    set->dyn_bufs[dyn_buf_idx].bo = bo;
-   if (set->v5_push_cmd && bo)
-      panvk_v5_cmd_add_bo(set->v5_push_cmd, bo);
+   set->dyn_bufs[dyn_buf_idx].buf = ubo_buf;
+   set->dyn_bufs[dyn_buf_idx].buf_offset = ubo_off;
 #endif
 }
 
@@ -371,6 +392,11 @@ panvk_desc_pool_free_set(struct panvk_descriptor_pool *pool,
 #if PAN_ARCH == 5
       free(set->v5_bos);
       set->v5_bos = NULL;
+      if (set->v5_descs_shadow && set->v5_descs_shadow != set->descs.host)
+         free(set->v5_descs_shadow);
+      set->v5_descs_shadow = NULL;
+      free(set->v5_ubos);
+      set->v5_ubos = NULL;
 #endif
       vk_descriptor_set_layout_unref(pool->base.device, &set_layout->vk);
       vk_object_base_finish(&set->base);
@@ -569,6 +595,18 @@ panvk_init_iub(struct panvk_descriptor_set *set, uint32_t binding,
       cfg.pointer = iub_data_dev;
       cfg.entries = PAN_ARCH == 5 ? CLAMP(DIV_ROUND_UP(iub_size_dev, 16u), 1u, 4096u) : iub_size_dev;
    }
+#if PAN_ARCH == 5
+   if (set->v5_ubos) {
+      uint32_t u_idx = panvk_get_desc_index(binding_layout, 0, NO_SUBDESC);
+      if (u_idx < set->desc_count) {
+         set->v5_ubos[u_idx] = (struct panvk_v5_ubo_info){
+            .size = iub_size_dev,
+            .iub_offset = iub_data_offset,
+            .is_iub = true,
+         };
+      }
+   }
+#endif
    write_desc(set, binding, 0, &padded_desc, NO_SUBDESC);
 #else
    struct mali_buffer_packed desc;
@@ -632,7 +670,9 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
    set->desc_count = num_descs;
 #if PAN_ARCH == 5
    set->v5_bos = num_descs ? calloc(num_descs, sizeof(struct pan_kmod_bo *)) : NULL;
-   set->v5_push_cmd = NULL;
+   set->v5_ubos = num_descs ? calloc(num_descs, sizeof(struct panvk_v5_ubo_info)) : NULL;
+   set->v5_descs_shadow =
+      (pool->desc_bo && num_descs) ? calloc(num_descs, PANVK_DESCRIPTOR_SIZE) : NULL;
 #endif
    if (pool->desc_bo) {
       set->descs.dev = descs_dev_addr;
@@ -854,8 +894,11 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
                dst_binding_layout, copy->dstArrayElement + i, NO_SUBDESC);
             for (uint32_t k = 0; k < stride; k++) {
                if (src_idx + k < src_set->desc_count &&
-                   dst_idx + k < dst_set->desc_count)
+                   dst_idx + k < dst_set->desc_count) {
                   dst_set->v5_bos[dst_idx + k] = src_set->v5_bos[src_idx + k];
+                  if (src_set->v5_ubos && dst_set->v5_ubos)
+                     dst_set->v5_ubos[dst_idx + k] = src_set->v5_ubos[src_idx + k];
+               }
             }
          }
 #endif

@@ -20,6 +20,9 @@
 #if PAN_ARCH >= 6
 #include "panvk_cmd_precomp.h"
 #endif
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 #include "panvk_buffer.h"
 #include "panvk_device.h"
 #include "panvk_device_memory.h"
@@ -712,7 +715,9 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH == 5
    if (draw->v5_deindexed || cmdbuf->state.gfx.vs.v5_prev_deindexed ||
        gfx_state_dirty(cmdbuf, VS) || draw->info.instance.count > 1 ||
-       draw->info.instance.base != 0)
+       draw->info.instance.base != cmdbuf->state.gfx.vs.v5_prev_instance_base ||
+       (vs->info.attribute_count > PAN_VERTEX_ID &&
+        draw->padded_vertex_count != cmdbuf->state.gfx.vs.v5_prev_padded_vertex_count))
       dirty = true;
 #endif
    if (!dirty)
@@ -833,6 +838,10 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
 
    cmdbuf->state.gfx.vs.attrib_bufs = bufs.gpu;
    cmdbuf->state.gfx.vs.attribs = attribs.gpu;
+#if PAN_ARCH == 5
+   cmdbuf->state.gfx.vs.v5_prev_instance_base = draw->info.instance.base;
+   cmdbuf->state.gfx.vs.v5_prev_padded_vertex_count = draw->padded_vertex_count;
+#endif
 
    if (num_imgs) {
       cmdbuf->state.gfx.vs.desc.img_attrib_table =
@@ -975,9 +984,7 @@ panvk_emit_vertex_dcd(struct panvk_cmd_buffer *cmdbuf,
 #if PAN_ARCH == 5
       panvk_v5_bind_push_ubo(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc, cmdbuf->state.gfx.vs.push_uniforms);
       cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
-      cfg.push_uniforms = cmdbuf->state.gfx.vs.v5_push_regs
-                             ? cmdbuf->state.gfx.vs.v5_push_regs
-                             : cmdbuf->state.gfx.vs.push_uniforms;
+      cfg.push_uniforms = cmdbuf->state.gfx.vs.v5_push_regs;
 #else
       cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
       cfg.push_uniforms = cmdbuf->state.gfx.vs.push_uniforms;
@@ -1205,9 +1212,7 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
          panvk_v5_bind_push_ubo(cmdbuf, fs_var, &cmdbuf->state.gfx.fs.desc,
                                 cmdbuf->state.gfx.fs.push_uniforms);
          cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
-         cfg.push_uniforms = cmdbuf->state.gfx.fs.v5_push_regs
-                                ? cmdbuf->state.gfx.fs.v5_push_regs
-                                : cmdbuf->state.gfx.fs.push_uniforms;
+         cfg.push_uniforms = cmdbuf->state.gfx.fs.v5_push_regs;
          cfg.textures = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
          cfg.samplers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
       }
@@ -1502,9 +1507,31 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          return result;
    }
 
+#if PAN_ARCH == 5
+   {
+      const bool new_batch = (batch != cmdbuf->v5_last_gfx_batch);
+      if (new_batch || gfx_state_dirty(cmdbuf, VB) ||
+          dyn_gfx_state_dirty(cmdbuf, VI_BINDINGS_VALID)) {
+         uint32_t vb_mask = cmdbuf->vk.dynamic_graphics_state.vi->bindings_valid;
+         u_foreach_bit(b, vb_mask)
+            if (cmdbuf->state.gfx.vb.bufs[b].bo)
+               panvk_v5_batch_add_bo(cmdbuf, batch, cmdbuf->state.gfx.vb.bufs[b].bo);
+      }
+      if (draw->info.index.size && cmdbuf->state.gfx.ib.buf)
+         panvk_v5_batch_add_bo(cmdbuf, batch, cmdbuf->state.gfx.ib.buf->bo);
+      if (new_batch || gfx_state_dirty(cmdbuf, DESC_STATE) ||
+          (used_set_mask & ~cmdbuf->v5_last_gfx_set_mask)) {
+         u_foreach_bit(s, used_set_mask)
+            panvk_v5_batch_add_desc_set(cmdbuf, batch, desc_state->sets[s]);
+         cmdbuf->v5_last_gfx_set_mask =
+            new_batch ? used_set_mask : (cmdbuf->v5_last_gfx_set_mask | used_set_mask);
+      }
+      cmdbuf->v5_last_gfx_batch = batch;
+   }
+#endif
+
    bool vs_desc_dirty = gfx_state_dirty(cmdbuf, DESC_STATE) ||
-                        gfx_state_dirty(cmdbuf, VS) ||
-                        (PAN_ARCH == 5 && gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS));
+                        gfx_state_dirty(cmdbuf, VS);
    if (vs_desc_dirty) {
       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
          cmdbuf, desc_state, vs, vs_desc_state);
@@ -1514,8 +1541,7 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    /* No need to setup the FS desc tables if the FS is not executed. */
    if (fs &&
-       (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, FS) ||
-        (PAN_ARCH == 5 && gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS)))) {
+       (gfx_state_dirty(cmdbuf, DESC_STATE) || gfx_state_dirty(cmdbuf, FS))) {
       result = panvk_per_arch(cmd_prepare_shader_desc_tables)(
          cmdbuf, desc_state, fs, fs_desc_state);
       if (result != VK_SUCCESS)
@@ -1587,8 +1613,17 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 
    /* Needs to be done before get_fs() is called because it depends on
     * fs.required being initialized. */
+#if PAN_ARCH == 5
+   bool prev_fs_req = cmdbuf->state.gfx.fs.required;
+#endif
    cmdbuf->state.gfx.fs.required =
       fs_required(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state);
+#if PAN_ARCH == 5
+   if (cmdbuf->state.gfx.fs.required && !prev_fs_req) {
+      gfx_state_set_dirty(cmdbuf, FS);
+      gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
+   }
+#endif
 
    result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
@@ -1668,9 +1703,15 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
          if (result != VK_SUCCESS)
             return;
 
+         unsigned vjob_local_dep = 0;
+#if PAN_ARCH == 5
+         if (cmdbuf->state.gfx.vs.v5_push_job_id &&
+             cmdbuf->state.gfx.vs.v5_push_batch == batch)
+            vjob_local_dep = cmdbuf->state.gfx.vs.v5_push_job_id;
+#endif
          unsigned vjob_id =
             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_VERTEX, false, false,
-                           0, copy_desc_job_id, &draw->jobs.vertex, false);
+                           vjob_local_dep, copy_desc_job_id, &draw->jobs.vertex, false);
 
          bool needs_tiling =
             !cmdbuf->vk.dynamic_graphics_state.rs.rasterizer_discard_enable ||
@@ -2074,44 +2115,83 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
          const uint64_t ib_addr = cmdbuf->state.gfx.ib.dev_addr + ib_byte_off;
          uint32_t min_idx = UINT32_MAX, max_idx = 0;
          bool cache_hit = false;
-         if (ib_buf->v5_ib_shadow) {
-            for (uint8_t c = 0; c < cmdbuf->v5_ib_cache_count; c++) {
-               if (cmdbuf->v5_ib_cache[c].ib_addr == ib_addr &&
-                   cmdbuf->v5_ib_cache[c].count == indexCount &&
-                   cmdbuf->v5_ib_cache[c].index_size == index_size) {
-                  min_idx = cmdbuf->v5_ib_cache[c].min_idx;
-                  max_idx = cmdbuf->v5_ib_cache[c].max_idx;
-                  cache_hit = true;
-                  break;
-               }
-            }
+         const uint32_t slot =
+            ((uint32_t)(ib_addr >> 2) ^ (indexCount * 0x9e3779b1u)) & 31u;
+         if (ib_buf->v5_ib_shadow &&
+             (cmdbuf->v5_ib_cache_valid & (1u << slot)) &&
+             cmdbuf->v5_ib_cache[slot].ib_addr == ib_addr &&
+             cmdbuf->v5_ib_cache[slot].count == indexCount &&
+             cmdbuf->v5_ib_cache[slot].index_size == index_size) {
+            min_idx = cmdbuf->v5_ib_cache[slot].min_idx;
+            max_idx = cmdbuf->v5_ib_cache[slot].max_idx;
+            cache_hit = true;
          }
          if (!cache_hit) {
             if (index_size == 2) {
                const uint16_t *p16 = (const uint16_t *)ptr;
-               for (uint32_t i = 0; i < indexCount; i++) {
+               uint32_t i = 0;
+               if (indexCount == 6) {
+                  uint64_t w0;
+                  uint32_t w1;
+                  memcpy(&w0, p16, 8);
+                  memcpy(&w1, p16 + 4, 4);
+                  uint32_t i0 = (uint16_t)w0;
+                  uint32_t i1 = (uint16_t)(w0 >> 16);
+                  uint32_t i2 = (uint16_t)(w0 >> 32);
+                  uint32_t i3 = (uint16_t)(w0 >> 48);
+                  uint32_t i4 = (uint16_t)w1;
+                  uint32_t i5 = (uint16_t)(w1 >> 16);
+                  min_idx = MIN2(MIN2(MIN2(i0, i1), MIN2(i2, i3)), MIN2(i4, i5));
+                  max_idx = MAX2(MAX2(MAX2(i0, i1), MAX2(i2, i3)), MAX2(i4, i5));
+                  i = 6;
+               }
+#if defined(__aarch64__)
+               if (i == 0 && indexCount >= 8) {
+                  uint16x8_t vmin = vdupq_n_u16(0xffff);
+                  uint16x8_t vmax = vdupq_n_u16(0);
+                  for (; i + 8 <= indexCount; i += 8) {
+                     uint16x8_t v = vld1q_u16(p16 + i);
+                     vmin = vminq_u16(vmin, v);
+                     vmax = vmaxq_u16(vmax, v);
+                  }
+                  min_idx = vminvq_u16(vmin);
+                  max_idx = vmaxvq_u16(vmax);
+               }
+#endif
+               for (; i < indexCount; i++) {
                   uint32_t v = p16[i];
                   if (v < min_idx) min_idx = v;
                   if (v > max_idx) max_idx = v;
                }
             } else {
                const uint32_t *p32 = (const uint32_t *)ptr;
-               for (uint32_t i = 0; i < indexCount; i++) {
+               uint32_t i = 0;
+#if defined(__aarch64__)
+               if (indexCount >= 4) {
+                  uint32x4_t vmin = vdupq_n_u32(0xffffffffu);
+                  uint32x4_t vmax = vdupq_n_u32(0);
+                  for (; i + 4 <= indexCount; i += 4) {
+                     uint32x4_t v = vld1q_u32(p32 + i);
+                     vmin = vminq_u32(vmin, v);
+                     vmax = vmaxq_u32(vmax, v);
+                  }
+                  min_idx = vminvq_u32(vmin);
+                  max_idx = vmaxvq_u32(vmax);
+               }
+#endif
+               for (; i < indexCount; i++) {
                   uint32_t v = p32[i];
                   if (v < min_idx) min_idx = v;
                   if (v > max_idx) max_idx = v;
                }
             }
             if (ib_buf->v5_ib_shadow) {
-               uint8_t slot = cmdbuf->v5_ib_cache_next;
                cmdbuf->v5_ib_cache[slot].ib_addr = ib_addr;
                cmdbuf->v5_ib_cache[slot].count = indexCount;
                cmdbuf->v5_ib_cache[slot].index_size = index_size;
                cmdbuf->v5_ib_cache[slot].min_idx = min_idx;
                cmdbuf->v5_ib_cache[slot].max_idx = max_idx;
-               cmdbuf->v5_ib_cache_next = (slot + 1) & 15;
-               if (cmdbuf->v5_ib_cache_count < 16)
-                  cmdbuf->v5_ib_cache_count++;
+               cmdbuf->v5_ib_cache_valid |= (1u << slot);
             }
          }
          int64_t raw_off = (int64_t)min_idx + (int64_t)vertexOffset;

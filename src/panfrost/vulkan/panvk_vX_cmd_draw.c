@@ -201,9 +201,13 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
       {
          struct panvk_image *rimg = container_of(
             resolve.dst_iview->vk.image, struct panvk_image, vk);
-         for (unsigned p = 0; p < rimg->plane_count; p++)
-            if (rimg->planes[p].mem)
+         for (unsigned p = 0; p < rimg->plane_count; p++) {
+            if (rimg->planes[p].mem) {
                panvk_v5_cmd_add_bo(cmdbuf, rimg->planes[p].mem->bo);
+               if (render->fb.bo_count < ARRAY_SIZE(render->fb.bos))
+                  render->fb.bos[render->fb.bo_count++] = rimg->planes[p].mem->bo;
+            }
+         }
       }
 #endif
       const struct pan_image *resolve_pimage =
@@ -1028,11 +1032,14 @@ panvk_per_arch(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].size = panvk_buffer_range(
             buffer, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
 #if PAN_ARCH == 5
-         panvk_v5_cmd_add_bo(cmdbuf, buffer->bo);
+         cmdbuf->state.gfx.vb.bufs[firstBinding + i].bo = buffer->bo;
 #endif
       } else {
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].address = 0;
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].size = 0;
+#if PAN_ARCH == 5
+         cmdbuf->state.gfx.vb.bufs[firstBinding + i].bo = NULL;
+#endif
       }
    }
 
@@ -1056,7 +1063,6 @@ panvk_per_arch(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH == 5
       cmdbuf->state.gfx.ib.buf = buf;
       cmdbuf->state.gfx.ib.buf_offset = offset;
-      panvk_v5_cmd_add_bo(cmdbuf, buf->bo);
 #endif
    } else {
 #if PAN_ARCH == 5

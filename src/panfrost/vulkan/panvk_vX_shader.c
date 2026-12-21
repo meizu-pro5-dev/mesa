@@ -1046,10 +1046,11 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       nir_progress(true, nir_shader_get_entrypoint(nir),
                    nir_metadata_control_flow);
       nir->info.num_ubos = MAX2(nir->info.num_ubos, push_ubo + 1);
-      if ((nir->info.stage == MESA_SHADER_VERTEX ||
-           nir->info.stage == MESA_SHADER_FRAGMENT) &&
-          push_ubo < 32) {
-         input.pushable_ubos = BITFIELD_BIT(push_ubo);
+      if (nir->info.stage == MESA_SHADER_VERTEX ||
+          nir->info.stage == MESA_SHADER_FRAGMENT) {
+         uint32_t n_ubos = MIN2(nir->info.num_ubos, 32u);
+         uint32_t mask = n_ubos == 32 ? ~0u : BITFIELD_MASK(n_ubos);
+         input.pushable_ubos = mask & ~shader->desc_info.v5_uab_ubo_mask;
       }
    }
    input.fau_consts.max_amount = 0;
@@ -1211,6 +1212,21 @@ panvk_shader_upload(struct panvk_device *dev,
    shader->spd = (struct panvk_priv_mem){0};
 #endif
 
+#if PAN_ARCH == 5
+   {
+      unsigned push_ubo =
+         shader->desc_info.others.count[PANVK_BIFROST_DESC_TABLE_UBO] +
+         shader->desc_info.dyn_ubos.count;
+      shader->v5_push_ubo_idx = (uint8_t)MIN2(push_ubo, 255u);
+      shader->v5_pushes_user_ubo = false;
+      for (unsigned k = 0; k < shader->info.push.count; k++) {
+         if (shader->info.push.words[k].ubo != push_ubo) {
+            shader->v5_pushes_user_ubo = true;
+            break;
+         }
+      }
+   }
+#endif
    if (!shader->bin_size)
       return VK_SUCCESS;
 

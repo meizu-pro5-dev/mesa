@@ -24,6 +24,9 @@ struct panvk_cmd_compute_state {
    const struct panvk_shader *shader;
    struct panvk_compute_sysvals sysvals;
    uint64_t push_uniforms;
+#if PAN_ARCH == 5
+   uint64_t v5_push_regs;
+#endif
    struct {
       struct panvk_shader_desc_state desc;
    } cs;

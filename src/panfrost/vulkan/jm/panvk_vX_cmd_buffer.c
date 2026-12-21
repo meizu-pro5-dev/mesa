@@ -412,6 +412,14 @@ panvk_per_arch(cmd_open_batch)(struct panvk_cmd_buffer *cmdbuf)
                 VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
    cmdbuf->cur_batch->jobs = UTIL_DYNARRAY_INIT;
    cmdbuf->cur_batch->event_ops = UTIL_DYNARRAY_INIT;
+#if PAN_ARCH == 5
+   util_dynarray_init(&cmdbuf->cur_batch->v5_high_bos, NULL);
+   for (unsigned w = 0; w < 64; w++) {
+      cmdbuf->cur_batch->v5_bo_bits[w] =
+         cmdbuf->v5_pending_bo_bits[w] | cmdbuf->v5_meta_bo_bits[w];
+      cmdbuf->v5_pending_bo_bits[w] = 0;
+   }
+#endif
    assert(cmdbuf->cur_batch);
    return cmdbuf->cur_batch;
 }
@@ -458,31 +466,72 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
 }
 
 #if PAN_ARCH == 5
-void
-panvk_v5_cmd_add_bo(struct panvk_cmd_buffer *cmdbuf, struct pan_kmod_bo *bo)
+static inline void
+v5_cmd_hold_bo_ref(struct panvk_cmd_buffer *cmdbuf, struct pan_kmod_bo *bo,
+                   uint32_t h)
 {
-   if (!bo)
-      return;
-   util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, existing) {
-      if (*existing == bo)
+   if (likely(h < 4096)) {
+      uint64_t bit = 1ull << (h & 63);
+      if (cmdbuf->v5_bo_bits[h >> 6] & bit)
          return;
+      cmdbuf->v5_bo_bits[h >> 6] |= bit;
+   } else {
+      util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, existing) {
+         if (*existing == bo)
+            return;
+      }
    }
    pan_kmod_bo_get(bo);
    util_dynarray_append(&cmdbuf->v5_bos, bo);
 }
 
 void
-panvk_v5_cmd_add_desc_set(struct panvk_cmd_buffer *cmdbuf,
-                          const struct panvk_descriptor_set *set)
+panvk_v5_batch_add_bo(struct panvk_cmd_buffer *cmdbuf,
+                      struct panvk_batch *batch,
+                      struct pan_kmod_bo *bo)
+{
+   if (!bo)
+      return;
+   uint32_t h = pan_kmod_bo_handle(bo);
+   v5_cmd_hold_bo_ref(cmdbuf, bo, h);
+   if (likely(h < 4096)) {
+      uint64_t bit = 1ull << (h & 63);
+      if (batch)
+         batch->v5_bo_bits[h >> 6] |= bit;
+      else
+         cmdbuf->v5_pending_bo_bits[h >> 6] |= bit;
+      if (cmdbuf->v5_meta_depth > 0)
+         cmdbuf->v5_meta_bo_bits[h >> 6] |= bit;
+   } else if (batch) {
+      util_dynarray_foreach(&batch->v5_high_bos, uint32_t, eh) {
+         if (*eh == h)
+            return;
+      }
+      util_dynarray_append(&batch->v5_high_bos, h);
+   }
+}
+
+void
+panvk_v5_cmd_add_bo(struct panvk_cmd_buffer *cmdbuf, struct pan_kmod_bo *bo)
+{
+   panvk_v5_batch_add_bo(cmdbuf, cmdbuf->cur_batch, bo);
+}
+
+void
+panvk_v5_batch_add_desc_set(struct panvk_cmd_buffer *cmdbuf,
+                            struct panvk_batch *batch,
+                            const struct panvk_descriptor_set *set)
 {
    if (!set)
       return;
-   util_dynarray_foreach(&cmdbuf->v5_desc_sets,
-                         const struct panvk_descriptor_set *, existing) {
-      if (*existing == set)
-         return;
+   if (set->v5_bos) {
+      for (unsigned k = 0; k < set->desc_count; k++)
+         if (set->v5_bos[k])
+            panvk_v5_batch_add_bo(cmdbuf, batch, set->v5_bos[k]);
    }
-   util_dynarray_append(&cmdbuf->v5_desc_sets, set);
+   for (unsigned k = 0; k < MAX_DYNAMIC_BUFFERS; k++)
+      if (set->dyn_bufs[k].bo)
+         panvk_v5_batch_add_bo(cmdbuf, batch, set->dyn_bufs[k].bo);
 }
 #endif
 
@@ -499,6 +548,9 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
       list_del(&batch->node);
       util_dynarray_fini(&batch->jobs);
       util_dynarray_fini(&batch->event_ops);
+#if PAN_ARCH == 5
+      util_dynarray_fini(&batch->v5_high_bos);
+#endif
 
       vk_free(&cmdbuf->vk.pool->alloc, batch);
    }
@@ -507,9 +559,16 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bo)
       pan_kmod_bo_put(*bo);
    util_dynarray_clear(&cmdbuf->v5_bos);
-   util_dynarray_clear(&cmdbuf->v5_desc_sets);
-   cmdbuf->v5_ib_cache_count = 0;
-   cmdbuf->v5_ib_cache_next = 0;
+   memset(cmdbuf->v5_bo_bits, 0, sizeof(cmdbuf->v5_bo_bits));
+   memset(cmdbuf->v5_pending_bo_bits, 0, sizeof(cmdbuf->v5_pending_bo_bits));
+   memset(cmdbuf->v5_meta_bo_bits, 0, sizeof(cmdbuf->v5_meta_bo_bits));
+   cmdbuf->v5_meta_depth = 0;
+   cmdbuf->v5_one_time_submit = false;
+   cmdbuf->v5_last_gfx_batch = NULL;
+   cmdbuf->v5_last_gfx_set_mask = 0;
+   cmdbuf->v5_last_cs_batch = NULL;
+   cmdbuf->v5_last_cs_set_mask = 0;
+   cmdbuf->v5_ib_cache_valid = 0;
 #endif
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
@@ -530,6 +589,9 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
       list_del(&batch->node);
       util_dynarray_fini(&batch->jobs);
       util_dynarray_fini(&batch->event_ops);
+#if PAN_ARCH == 5
+      util_dynarray_fini(&batch->v5_high_bos);
+#endif
 
       vk_free(&cmdbuf->vk.pool->alloc, batch);
    }
@@ -542,7 +604,6 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bo)
       pan_kmod_bo_put(*bo);
    util_dynarray_fini(&cmdbuf->v5_bos);
-   util_dynarray_fini(&cmdbuf->v5_desc_sets);
 #endif
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
@@ -618,7 +679,6 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    list_inithead(&cmdbuf->batches);
 #if PAN_ARCH == 5
    util_dynarray_init(&cmdbuf->v5_bos, NULL);
-   util_dynarray_init(&cmdbuf->v5_desc_sets, NULL);
 #endif
    *cmdbuf_out = &cmdbuf->vk;
    return VK_SUCCESS;
@@ -637,6 +697,10 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
    vk_command_buffer_begin(&cmdbuf->vk, pBeginInfo);
+#if PAN_ARCH == 5
+   cmdbuf->v5_one_time_submit =
+      (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
+#endif
 
    return VK_SUCCESS;
 }

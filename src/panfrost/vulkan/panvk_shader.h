@@ -381,6 +381,9 @@ struct panvk_shader_desc_info {
       struct panvk_priv_mem map;
       uint32_t count[PANVK_BIFROST_DESC_TABLE_COUNT];
    } others;
+#if PAN_ARCH == 5
+   uint32_t v5_uab_ubo_mask;
+#endif
 #else
    struct {
       uint32_t map[MAX_DYNAMIC_BUFFERS];
@@ -414,6 +417,10 @@ struct panvk_shader_variant {
 
    struct panvk_priv_mem code_mem;
 
+#if PAN_ARCH == 5
+   uint8_t v5_push_ubo_idx;
+   bool v5_pushes_user_ubo;
+#endif
 #if PAN_ARCH < 9
    struct panvk_priv_mem rsd;
 #else

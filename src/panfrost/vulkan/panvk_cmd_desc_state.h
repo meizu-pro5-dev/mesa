@@ -62,6 +62,10 @@ struct panvk_push_set {
    struct panvk_cmd_pool_obj base;
    struct panvk_descriptor_set set;
    struct panvk_opaque_desc descs[MAX_PUSH_DESCS];
+#if PAN_ARCH == 5
+   struct pan_kmod_bo *v5_bos[MAX_PUSH_DESCS];
+   struct panvk_v5_ubo_info v5_ubos[MAX_PUSH_DESCS];
+#endif
 };
 
 struct panvk_descriptor_state {

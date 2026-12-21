@@ -33,6 +33,9 @@ struct panvk_cmd_buffer;
 struct panvk_attrib_buf {
    uint64_t address;
    unsigned size;
+#if PAN_ARCH == 5
+   struct pan_kmod_bo *bo;
+#endif
 };
 
 struct panvk_resolve_attachment {
@@ -84,7 +87,7 @@ struct panvk_rendering_state {
 
 #if PAN_ARCH < 9
       uint32_t bo_count;
-      struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + 2];
+      struct pan_kmod_bo *bos[(MAX_RTS * PANVK_MAX_PLANES) + MAX_RTS + 4];
       bool needs_load;
       bool needs_store;
 #endif
@@ -169,6 +172,8 @@ struct panvk_cmd_graphics_state {
       uint64_t push_uniforms;
 #if PAN_ARCH == 5
       uint64_t v5_push_regs;
+      unsigned v5_push_job_id;
+      const void *v5_push_batch;
 #endif
 #if PAN_ARCH < 9
       uint64_t attribs;
@@ -179,6 +184,8 @@ struct panvk_cmd_graphics_state {
       bool previous_draw_was_indirect;
 #if PAN_ARCH == 5
       bool v5_prev_deindexed;
+      uint32_t v5_prev_instance_base;
+      uint32_t v5_prev_padded_vertex_count;
 #endif
 #endif
    } vs;

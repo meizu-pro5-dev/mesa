@@ -232,7 +232,7 @@ panvk_image_can_use_mod(struct panvk_image *image,
              image->vk.image_type != VK_IMAGE_TYPE_2D ||
              image->vk.samples != 1 || image->vk.mip_levels != 1 ||
              image->vk.array_layers != 1 ||
-             image->vk.extent.width < 64 || image->vk.extent.height < 64 ||
+             image->vk.extent.width < 16 || image->vk.extent.height < 16 ||
              image->vk.external_handle_types != 0 ||
              (iusage && (iusage->wsi || iusage->legacy_scanout)) ||
              (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))

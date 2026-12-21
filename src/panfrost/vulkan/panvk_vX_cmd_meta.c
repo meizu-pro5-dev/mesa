@@ -48,12 +48,25 @@ meta_compute_start(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_descriptor_set *push_set0 =
       cmdbuf->state.compute.desc_state.push_sets[0];
 
+#if PAN_ARCH == 5
+   cmdbuf->v5_meta_depth++;
+   for (unsigned w = 0; w < 64; w++)
+      cmdbuf->v5_meta_bo_bits[w] |= cmdbuf->v5_pending_bo_bits[w];
+#endif
    save_ctx->set0 = set0;
    if (push_set0 && push_set0 == set0) {
       save_ctx->push_set0.desc_count = push_set0->desc_count;
       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
       memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
              push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
+#if PAN_ARCH == 5
+      if (push_set0->v5_bos)
+         memcpy(save_ctx->push_set0.v5_bos, push_set0->v5_bos,
+                push_set0->desc_count * sizeof(push_set0->v5_bos[0]));
+      if (push_set0->v5_ubos)
+         memcpy(save_ctx->push_set0.v5_ubos, push_set0->v5_ubos,
+                push_set0->desc_count * sizeof(push_set0->v5_ubos[0]));
+#endif
    }
 
    save_ctx->push_constants = cmdbuf->state.push_constants;
@@ -84,6 +97,14 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
    if (save_ctx->push_set0.desc_count) {
       memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
              save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
+#if PAN_ARCH == 5
+      if (push_set0->v5_bos)
+         memcpy(push_set0->v5_bos, save_ctx->push_set0.v5_bos,
+                save_ctx->push_set0.desc_count * sizeof(push_set0->v5_bos[0]));
+      if (push_set0->v5_ubos)
+         memcpy(push_set0->v5_ubos, save_ctx->push_set0.v5_ubos,
+                save_ctx->push_set0.desc_count * sizeof(push_set0->v5_ubos[0]));
+#endif
       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
       push_set0->desc_count = save_ctx->push_set0.desc_count;
    }
@@ -95,6 +116,12 @@ meta_compute_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.compute.cs.desc = save_ctx->cs.desc;
    compute_state_set_dirty(cmdbuf, CS);
    compute_state_set_dirty(cmdbuf, DESC_STATE);
+#if PAN_ARCH == 5
+   if (cmdbuf->v5_meta_depth > 0 && --cmdbuf->v5_meta_depth == 0) {
+      memset(cmdbuf->v5_meta_bo_bits, 0, sizeof(cmdbuf->v5_meta_bo_bits));
+      memset(cmdbuf->v5_pending_bo_bits, 0, sizeof(cmdbuf->v5_pending_bo_bits));
+   }
+#endif
 }
 
 static void
@@ -106,12 +133,25 @@ meta_gfx_start(struct panvk_cmd_buffer *cmdbuf,
    struct panvk_descriptor_set *push_set0 =
       cmdbuf->state.gfx.desc_state.push_sets[0];
 
+#if PAN_ARCH == 5
+   cmdbuf->v5_meta_depth++;
+   for (unsigned w = 0; w < 64; w++)
+      cmdbuf->v5_meta_bo_bits[w] |= cmdbuf->v5_pending_bo_bits[w];
+#endif
    save_ctx->set0 = set0;
    if (push_set0 && push_set0 == set0) {
       save_ctx->push_set0.desc_count = push_set0->desc_count;
       save_ctx->push_set0.descs_dev_addr = push_set0->descs.dev;
       memcpy(save_ctx->push_set0.desc_storage, push_set0->descs.host,
              push_set0->desc_count * PANVK_DESCRIPTOR_SIZE);
+#if PAN_ARCH == 5
+      if (push_set0->v5_bos)
+         memcpy(save_ctx->push_set0.v5_bos, push_set0->v5_bos,
+                push_set0->desc_count * sizeof(push_set0->v5_bos[0]));
+      if (push_set0->v5_ubos)
+         memcpy(save_ctx->push_set0.v5_ubos, push_set0->v5_ubos,
+                push_set0->desc_count * sizeof(push_set0->v5_ubos[0]));
+#endif
    }
 
    save_ctx->push_constants = cmdbuf->state.push_constants;
@@ -162,6 +202,14 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    if (save_ctx->push_set0.desc_count) {
       memcpy(push_set0->descs.host, save_ctx->push_set0.desc_storage,
              save_ctx->push_set0.desc_count * PANVK_DESCRIPTOR_SIZE);
+#if PAN_ARCH == 5
+      if (push_set0->v5_bos)
+         memcpy(push_set0->v5_bos, save_ctx->push_set0.v5_bos,
+                save_ctx->push_set0.desc_count * sizeof(push_set0->v5_bos[0]));
+      if (push_set0->v5_ubos)
+         memcpy(push_set0->v5_ubos, save_ctx->push_set0.v5_ubos,
+                save_ctx->push_set0.desc_count * sizeof(push_set0->v5_ubos[0]));
+#endif
       push_set0->descs.dev = save_ctx->push_set0.descs_dev_addr;
       push_set0->desc_count = save_ctx->push_set0.desc_count;
    }
@@ -203,6 +251,12 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    gfx_state_set_dirty(cmdbuf, RENDER_STATE);
 
    cmdbuf->state.gfx.vk_meta = false;
+#if PAN_ARCH == 5
+   if (cmdbuf->v5_meta_depth > 0 && --cmdbuf->v5_meta_depth == 0) {
+      memset(cmdbuf->v5_meta_bo_bits, 0, sizeof(cmdbuf->v5_meta_bo_bits));
+      memset(cmdbuf->v5_pending_bo_bits, 0, sizeof(cmdbuf->v5_pending_bo_bits));
+   }
+#endif
 }
 
 #if PAN_ARCH == 5
@@ -277,7 +331,8 @@ v5_shadow_copy_ib(struct panvk_cmd_buffer *cmdbuf,
    /* Shadow-copy CPU-staged uploads into static index buffers (<= 512 KB) so
     * Skia's DEVICE_LOCAL quad/text/rrect IBs hit native Midgard hardware
     * indexed draws with zero compute shaders or VB copies. */
-   if ((dst->vk.usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) &&
+   if ((dst->vk.usage & (VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) &&
        !dst->v5_gpu_written && dst->vk.size > 0 && dst->vk.size <= 512 * 1024 &&
        src && !src->v5_gpu_written && src->mem && src->mem->addr.host) {
       if (!dst->v5_ib_shadow) {
@@ -300,7 +355,7 @@ v5_shadow_copy_ib(struct panvk_cmd_buffer *cmdbuf,
                    (const uint8_t *)src->mem->addr.host + s_off, r->size);
          }
          if (ok) {
-            cmdbuf->v5_ib_cache_count = 0;
+            cmdbuf->v5_ib_cache_valid = 0;
             return;
          }
       }
@@ -317,7 +372,8 @@ v5_shadow_update_ib(struct panvk_cmd_buffer *cmdbuf, VkBuffer _dst,
    if (!dst)
       return;
    panvk_v5_cmd_add_bo(cmdbuf, dst->bo);
-   if ((dst->vk.usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) &&
+   if ((dst->vk.usage & (VK_BUFFER_USAGE_INDEX_BUFFER_BIT |
+                         VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) &&
        !dst->v5_gpu_written && dst->vk.size > 0 && dst->vk.size <= 512 * 1024 &&
        dstOffset + dataSize <= dst->vk.size) {
       if (!dst->v5_ib_shadow) {
@@ -327,7 +383,7 @@ v5_shadow_update_ib(struct panvk_cmd_buffer *cmdbuf, VkBuffer _dst,
       }
       if (dst->v5_ib_shadow) {
          memcpy((uint8_t *)dst->v5_ib_shadow + dstOffset, pData, dataSize);
-         cmdbuf->v5_ib_cache_count = 0;
+         cmdbuf->v5_ib_cache_valid = 0;
          return;
       }
    }
@@ -343,10 +399,10 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 #if PAN_ARCH == 5
-   v5_add_img_bos(cmdbuf, pBlitImageInfo->srcImage);
-   v5_add_img_bos(cmdbuf, pBlitImageInfo->dstImage);
    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->srcImage));
    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->dstImage));
+   v5_add_img_bos(cmdbuf, pBlitImageInfo->srcImage);
+   v5_add_img_bos(cmdbuf, pBlitImageInfo->dstImage);
 #endif
 
    meta_gfx_start(cmdbuf, &save);
@@ -363,9 +419,9 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
 #if PAN_ARCH == 5
+   panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pResolveImageInfo->dstImage));
    v5_add_img_bos(cmdbuf, pResolveImageInfo->srcImage);
    v5_add_img_bos(cmdbuf, pResolveImageInfo->dstImage);
-   panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pResolveImageInfo->dstImage));
 #endif
    meta_gfx_start(cmdbuf, &save);
    vk_meta_resolve_image2(&cmdbuf->vk, &dev->meta, pResolveImageInfo);
@@ -550,15 +606,15 @@ panvk_per_arch(CmdCopyBufferToImage2)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyBufferToImageInfo->dstImage);
-#if PAN_ARCH == 5
-   v5_add_buf_bo(cmdbuf, pCopyBufferToImageInfo->srcBuffer);
-   v5_add_img_bos(cmdbuf, pCopyBufferToImageInfo->dstImage);
-   panvk_v5_ensure_afbc_init(cmdbuf, img);
-#endif
-
    /* Early out if this operation was lowered. */
    if (lower_copy_buffer_to_image(commandBuffer, pCopyBufferToImageInfo))
       return;
+
+#if PAN_ARCH == 5
+   panvk_v5_ensure_afbc_init(cmdbuf, img);
+   v5_add_buf_bo(cmdbuf, pCopyBufferToImageInfo->srcBuffer);
+   v5_add_img_bos(cmdbuf, pCopyBufferToImageInfo->dstImage);
+#endif
 
    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(img);
    struct vk_meta_copy_image_properties img_props =
@@ -596,9 +652,9 @@ panvk_per_arch(CmdCopyImageToBuffer2)(
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
 #if PAN_ARCH == 5
+   panvk_v5_ensure_afbc_init(cmdbuf, img);
    v5_add_img_bos(cmdbuf, pCopyImageToBufferInfo->srcImage);
    v5_mark_buf_written(cmdbuf, pCopyImageToBufferInfo->dstBuffer);
-   panvk_v5_ensure_afbc_init(cmdbuf, img);
 #endif
    meta_compute_start(cmdbuf, &save);
    vk_meta_copy_image_to_buffer(&cmdbuf->vk, &dev->meta, pCopyImageToBufferInfo,
@@ -723,16 +779,16 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, src_img, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(panvk_image, dst_img, pCopyImageInfo->dstImage);
-#if PAN_ARCH == 5
-   v5_add_img_bos(cmdbuf, pCopyImageInfo->srcImage);
-   v5_add_img_bos(cmdbuf, pCopyImageInfo->dstImage);
-   panvk_v5_ensure_afbc_init(cmdbuf, src_img);
-   panvk_v5_ensure_afbc_init(cmdbuf, dst_img);
-#endif
-
    /* Early out if this operation was lowered. */
    if (lower_copy_image(commandBuffer, pCopyImageInfo))
       return;
+
+#if PAN_ARCH == 5
+   panvk_v5_ensure_afbc_init(cmdbuf, src_img);
+   panvk_v5_ensure_afbc_init(cmdbuf, dst_img);
+   v5_add_img_bos(cmdbuf, pCopyImageInfo->srcImage);
+   v5_add_img_bos(cmdbuf, pCopyImageInfo->dstImage);
+#endif
 
    const bool use_gfx_pipeline = copy_to_image_use_gfx_pipeline(dst_img);
    struct vk_meta_copy_image_properties dst_img_props =

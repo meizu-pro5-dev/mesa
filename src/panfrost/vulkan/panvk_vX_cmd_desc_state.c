@@ -83,6 +83,10 @@ cmd_get_push_desc_set(struct vk_command_buffer *vk_cmdbuf,
       list_del(&push_set->base.node);
       list_addtail(&push_set->base.node, &cmdbuf->push_sets);
       memset(push_set->descs, 0, sizeof(push_set->descs));
+#if PAN_ARCH == 5
+      memset(push_set->v5_bos, 0, sizeof(push_set->v5_bos));
+      memset(push_set->v5_ubos, 0, sizeof(push_set->v5_ubos));
+#endif
    } else {
       push_set = vk_zalloc(&pool->vk.alloc, sizeof(*push_set), 8,
                            VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
@@ -96,6 +100,11 @@ cmd_get_push_desc_set(struct vk_command_buffer *vk_cmdbuf,
    if (desc_state->push_sets[set_idx] == NULL) {
       desc_state->push_sets[set_idx] = &push_set->set;
       push_set->set.descs.host = push_set->descs;
+#if PAN_ARCH == 5
+      push_set->set.v5_descs_shadow = push_set->descs;
+      push_set->set.v5_bos = push_set->v5_bos;
+      push_set->set.v5_ubos = push_set->v5_ubos;
+#endif
    }
 
    struct panvk_descriptor_set *set = desc_state->push_sets[set_idx];
@@ -201,8 +210,16 @@ panvk_per_arch(cmd_prepare_shader_desc_tables)(
          i == PANVK_BIFROST_DESC_TABLE_UBO ? 8 : PANVK_DESCRIPTOR_SIZE;
 
 #if PAN_ARCH == 5
-      if (i == PANVK_BIFROST_DESC_TABLE_UBO)
+      if (i == PANVK_BIFROST_DESC_TABLE_UBO) {
+         if (!shader->info.ubo_mask) {
+            shader_desc_state->table_hosts[i] = NULL;
+            shader_desc_state->last_push_gpu = 0;
+            shader_desc_state->last_push_index = UINT32_MAX;
+            shader_desc_state->ubo_table_count = 0;
+            continue;
+         }
          desc_count++;
+      }
       if (i == PANVK_BIFROST_DESC_TABLE_TEXTURE)
          desc_size = sizeof(uint64_t);
 #endif
@@ -408,14 +425,7 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
 
       compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
-#if PAN_ARCH == 5
-   for (uint32_t i = 0; i < pBindDescriptorSetsInfo->descriptorSetCount; i++) {
-      VK_FROM_HANDLE(panvk_descriptor_set, set,
-                     pBindDescriptorSetsInfo->pDescriptorSets[i]);
-      if (set)
-         panvk_v5_cmd_add_desc_set(cmdbuf, set);
-   }
-#endif
+
 }
 
 static void
@@ -435,17 +445,9 @@ push_desc_set_write(struct panvk_cmd_buffer *cmd,
 
    push_set->layout = set_layout;
    push_set->desc_count = set_layout->desc_count;
-#if PAN_ARCH == 5
-   push_set->v5_push_cmd = cmd;
-#endif
-
    for (uint32_t i = 0; i < info->descriptorWriteCount; i++)
       panvk_per_arch(descriptor_set_write)(push_set,
                                            &info->pDescriptorWrites[i], true);
-
-#if PAN_ARCH == 5
-   push_set->v5_push_cmd = NULL;
-#endif
    push_set->descs.dev = 0;
    push_set->layout = NULL;
 }
@@ -494,16 +496,8 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
 
    push_set->layout = set_layout;
    push_set->desc_count = set_layout->desc_count;
-#if PAN_ARCH == 5
-   push_set->v5_push_cmd = cmdbuf;
-#endif
-
    panvk_per_arch(descriptor_set_write_template)(
       push_set, template, pPushDescriptorSetWithTemplateInfo->pData, true);
-
-#if PAN_ARCH == 5
-   push_set->v5_push_cmd = NULL;
-#endif
    push_set->descs.dev = 0;
    push_set->layout = NULL;
 
@@ -520,7 +514,10 @@ panvk_v5_bind_push_ubo(struct panvk_cmd_buffer *cmdbuf,
                        struct panvk_shader_desc_state *state,
                        uint64_t push_gpu)
 {
-   if (!shader || !shader->info.ubo_count)
+   if (!shader || !shader->info.ubo_count || !push_gpu)
+      return;
+   if (shader->v5_push_ubo_idx < 32 &&
+       !(shader->info.ubo_mask & BITFIELD_BIT(shader->v5_push_ubo_idx)))
       return;
    struct mali_uniform_buffer_packed *ubos =
       state->table_hosts[PANVK_BIFROST_DESC_TABLE_UBO];

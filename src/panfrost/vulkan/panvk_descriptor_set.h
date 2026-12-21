@@ -42,6 +42,15 @@ struct panvk_ssbo_addr {
 #endif
 
 #if defined(PAN_ARCH) && PAN_ARCH == 5
+struct panvk_buffer;
+struct panvk_v5_ubo_info {
+   struct panvk_buffer *buf;
+   uint64_t offset;
+   uint64_t size;
+   uint32_t iub_offset;
+   bool is_iub;
+};
+
 struct panvk_midgard_texture_desc {
    uint64_t pointer;
    uint32_t width, height, depth;
@@ -68,6 +77,8 @@ struct panvk_descriptor_set {
       uint64_t size;
 #if PAN_ARCH == 5
       struct pan_kmod_bo *bo;
+      struct panvk_buffer *buf;
+      uint64_t buf_offset;
 #endif
    } dyn_bufs[MAX_DYNAMIC_BUFFERS];
 
@@ -75,7 +86,8 @@ struct panvk_descriptor_set {
    unsigned desc_count;
 #if PAN_ARCH == 5
    struct pan_kmod_bo **v5_bos;
-   struct panvk_cmd_buffer *v5_push_cmd;
+   void *v5_descs_shadow;
+   struct panvk_v5_ubo_info *v5_ubos;
 #endif
 };
 

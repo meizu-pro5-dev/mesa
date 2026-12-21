@@ -25,6 +25,10 @@ struct panvk_cmd_meta_compute_save_ctx {
    const struct panvk_descriptor_set *set0;
    struct {
       struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
+#if PAN_ARCH == 5
+      struct pan_kmod_bo *v5_bos[MAX_PUSH_DESCS];
+      struct panvk_v5_ubo_info v5_ubos[MAX_PUSH_DESCS];
+#endif
       uint64_t descs_dev_addr;
       uint32_t desc_count;
    } push_set0;
@@ -36,6 +40,10 @@ struct panvk_cmd_meta_graphics_save_ctx {
    const struct panvk_descriptor_set *set0;
    struct {
       struct panvk_opaque_desc desc_storage[MAX_PUSH_DESCS];
+#if PAN_ARCH == 5
+      struct pan_kmod_bo *v5_bos[MAX_PUSH_DESCS];
+      struct panvk_v5_ubo_info v5_ubos[MAX_PUSH_DESCS];
+#endif
       uint64_t descs_dev_addr;
       uint32_t desc_count;
    } push_set0;

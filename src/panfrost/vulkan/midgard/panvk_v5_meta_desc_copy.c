@@ -33,6 +33,10 @@ panvk_v5_meta_get_copy_desc_job(struct panvk_cmd_buffer *cmd,
       unsigned count = shader->desc_info.others.count[table];
       if (!count)
          continue;
+      if (!dst->table_hosts[table]) {
+         map_offset += count;
+         continue;
+      }
 
       unsigned size = (table == PANVK_BIFROST_DESC_TABLE_UBO ||
                        table == PANVK_BIFROST_DESC_TABLE_TEXTURE)
@@ -59,8 +63,10 @@ panvk_v5_meta_get_copy_desc_job(struct panvk_cmd_buffer *cmd,
                continue;
             }
             /* Storage descriptors pack format in the high stride bits. */
+            const void *src_base =
+               set->v5_descs_shadow ? set->v5_descs_shadow : set->descs.host;
             memcpy(output,
-                   (const uint8_t *)set->descs.host + index * PANVK_DESCRIPTOR_SIZE,
+                   (const uint8_t *)src_base + index * PANVK_DESCRIPTOR_SIZE,
                    stride);
             uint32_t *words = output;
             unsigned format = words[2] >> 10;
@@ -77,8 +83,10 @@ panvk_v5_meta_get_copy_desc_job(struct panvk_cmd_buffer *cmd,
          if (!set || index >= set->desc_count) {
             memset(output, 0, size);
          } else {
+            const void *src_base =
+               set->v5_descs_shadow ? set->v5_descs_shadow : set->descs.host;
             memcpy(output,
-                   (const uint8_t *)set->descs.host + index * PANVK_DESCRIPTOR_SIZE,
+                   (const uint8_t *)src_base + index * PANVK_DESCRIPTOR_SIZE,
                    size);
          }
       }

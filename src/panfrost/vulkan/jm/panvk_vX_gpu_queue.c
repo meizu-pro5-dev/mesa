@@ -260,28 +260,10 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
 
-      unsigned cmd_v5_cap = 0;
-#if PAN_ARCH == 5
-      cmd_v5_cap += util_dynarray_num_elements(&cmdbuf->v5_bos, struct pan_kmod_bo *);
-      util_dynarray_foreach(&cmdbuf->v5_desc_sets,
-                            const struct panvk_descriptor_set *, setp) {
-         const struct panvk_descriptor_set *set = *setp;
-         if (!set)
-            continue;
-         if (set->v5_bos) {
-            for (unsigned k = 0; k < set->desc_count; k++)
-               if (set->v5_bos[k])
-                  cmd_v5_cap++;
-         }
-         for (unsigned k = 0; k < MAX_DYNAMIC_BUFFERS; k++)
-            if (set->dyn_bufs[k].bo)
-               cmd_v5_cap++;
-      }
-#endif
       unsigned base_cap = panvk_pool_num_bos(&cmdbuf->desc_pool) +
                           panvk_pool_num_bos(&cmdbuf->varying_pool) +
                           panvk_pool_num_bos(&cmdbuf->tls_pool) +
-                          1 + resident->count + cmd_v5_cap;
+                          1 + resident->count;
       uint32_t base_raw[base_cap];
       unsigned base_raw_n = 0;
       panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &base_raw[base_raw_n]);
@@ -297,24 +279,6 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
               resident->bos[i] != dev->indirect_varying_buffer->bo))
             base_raw[base_raw_n++] = pan_kmod_bo_handle(resident->bos[i]);
       }
-#if PAN_ARCH == 5
-      util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bop)
-         base_raw[base_raw_n++] = pan_kmod_bo_handle(*bop);
-      util_dynarray_foreach(&cmdbuf->v5_desc_sets,
-                            const struct panvk_descriptor_set *, setp) {
-         const struct panvk_descriptor_set *set = *setp;
-         if (!set)
-            continue;
-         if (set->v5_bos) {
-            for (unsigned k = 0; k < set->desc_count; k++)
-               if (set->v5_bos[k])
-                  base_raw[base_raw_n++] = pan_kmod_bo_handle(set->v5_bos[k]);
-         }
-         for (unsigned k = 0; k < MAX_DYNAMIC_BUFFERS; k++)
-            if (set->dyn_bufs[k].bo)
-               base_raw[base_raw_n++] = pan_kmod_bo_handle(set->dyn_bufs[k].bo);
-      }
-#endif
       assert(base_raw_n <= base_cap);
 
       /* Deduplicate cmdbuf-level BOs ONCE before iterating batches. */
@@ -346,17 +310,43 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
       }
 
       list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+         unsigned batch_v5_cap = 0;
+         unsigned high_v5_cap = 0;
+#if PAN_ARCH == 5
+         for (unsigned w = 0; w < 64; w++) {
+            uint64_t new_bits = batch->v5_bo_bits[w] & ~base_seen[w];
+            if (new_bits)
+               batch_v5_cap += util_bitcount64(new_bits);
+         }
+         high_v5_cap = util_dynarray_num_elements(&batch->v5_high_bos, uint32_t);
+         batch_v5_cap += high_v5_cap;
+#endif
          unsigned extra_cap = batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
                               (batch->blit.dst ? 1 : 0) +
                               (batch->vtc_jc.first_tiler ? 1 : 0);
-         uint32_t bos[base_bos_n + extra_cap];
+         uint32_t bos[base_bos_n + batch_v5_cap + extra_cap];
          memcpy(bos, base_raw, base_bos_n * sizeof(uint32_t));
          uint64_t seen[64];
          memcpy(seen, base_seen, sizeof(seen));
          unsigned nr_bos = base_bos_n;
+#if PAN_ARCH == 5
+         for (unsigned w = 0; w < 64; w++) {
+            uint64_t new_bits = batch->v5_bo_bits[w] & ~seen[w];
+            if (!new_bits)
+               continue;
+            seen[w] |= new_bits;
+            uint32_t base_h = w << 6;
+            u_foreach_bit64(b, new_bits)
+               bos[nr_bos++] = base_h + b;
+         }
+#endif
 
-         uint32_t extra[extra_cap + 1];
+         uint32_t extra[extra_cap + high_v5_cap + 1];
          unsigned n_extra = 0;
+#if PAN_ARCH == 5
+         util_dynarray_foreach(&batch->v5_high_bos, uint32_t, hh)
+            extra[n_extra++] = *hh;
+#endif
          for (unsigned i = 0; i < batch->fb.bo_count; i++)
             extra[n_extra++] = pan_kmod_bo_handle(batch->fb.bos[i]);
          if (batch->blit.src)
