@@ -297,17 +297,29 @@ panvk_per_arch(cmd_prepare_tiler_context)(struct panvk_cmd_buffer *cmdbuf,
       return VK_SUCCESS;
    bool draws = batch->vtc_jc.first_tiler != NULL;
    bool hierarchy = !pdev->model->quirks.no_hierarchical_tiling;
+   unsigned vertex_count =
+      draws ? MAX2(batch->tiler.ctx.midgard.vertex_count, 4u) : 0;
    unsigned size = pan_tiler_get_polygon_list_size(fb->width_px, fb->height_px,
-                                                   draws ? ~0u : 0, hierarchy);
-   struct pan_ptr list = panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, 4096);
-   if (!list.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-   memset(list.cpu, 0, size);
-   if (!draws && !hierarchy)
-      *(uint32_t *)((uint8_t *)list.cpu + MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE) = 0xa0000000;
+                                                   vertex_count, hierarchy);
+   struct pan_ptr list;
+   if (draws) {
+      /* GPU WRITE_VALUE_JOB zeroes the polygon list header on-device, so use
+       * NO_MMAP varying_pool to avoid CPU mmap, page faults, memset, and
+       * cache flushes on every render pass. */
+      list = panvk_cmd_alloc_dev_mem(cmdbuf, varying, size, 4096);
+      if (!list.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   } else {
+      list = panvk_cmd_alloc_dev_mem(cmdbuf, desc, size, 4096);
+      if (!list.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      memset(list.cpu, 0, size);
+      if (!hierarchy)
+         *(uint32_t *)((uint8_t *)list.cpu + MALI_MIDGARD_TILER_MINIMUM_HEADER_SIZE) = 0xa0000000;
+   }
    batch->tiler.ctx.midgard.polygon_list = list.gpu;
    batch->tiler.ctx.midgard.no_hierarchical_tiling = !hierarchy;
-   batch->tiler.ctx.midgard.vertex_count = draws ? ~0u : 0;
+   batch->tiler.ctx.midgard.vertex_count = vertex_count;
    batch->tiler.ctx.midgard.disable = !draws;
    batch->tiler.ctx.midgard.heap.start = dev->tiler_heap->addr.dev;
    batch->tiler.ctx.midgard.heap.size = pan_kmod_bo_size(dev->tiler_heap->bo);
@@ -445,6 +457,35 @@ panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
     */
 }
 
+#if PAN_ARCH == 5
+void
+panvk_v5_cmd_add_bo(struct panvk_cmd_buffer *cmdbuf, struct pan_kmod_bo *bo)
+{
+   if (!bo)
+      return;
+   util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, existing) {
+      if (*existing == bo)
+         return;
+   }
+   pan_kmod_bo_get(bo);
+   util_dynarray_append(&cmdbuf->v5_bos, bo);
+}
+
+void
+panvk_v5_cmd_add_desc_set(struct panvk_cmd_buffer *cmdbuf,
+                          const struct panvk_descriptor_set *set)
+{
+   if (!set)
+      return;
+   util_dynarray_foreach(&cmdbuf->v5_desc_sets,
+                         const struct panvk_descriptor_set *, existing) {
+      if (*existing == set)
+         return;
+   }
+   util_dynarray_append(&cmdbuf->v5_desc_sets, set);
+}
+#endif
+
 static void
 panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
                    VkCommandBufferResetFlags flags)
@@ -462,6 +503,14 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
       vk_free(&cmdbuf->vk.pool->alloc, batch);
    }
 
+#if PAN_ARCH == 5
+   util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bo)
+      pan_kmod_bo_put(*bo);
+   util_dynarray_clear(&cmdbuf->v5_bos);
+   util_dynarray_clear(&cmdbuf->v5_desc_sets);
+   cmdbuf->v5_ib_cache_count = 0;
+   cmdbuf->v5_ib_cache_next = 0;
+#endif
    panvk_pool_reset(&cmdbuf->desc_pool);
    panvk_pool_reset(&cmdbuf->tls_pool);
    panvk_pool_reset(&cmdbuf->varying_pool);
@@ -489,6 +538,12 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
    panvk_shader_link_cleanup(&cmdbuf->state.gfx.link);
 #endif
 
+#if PAN_ARCH == 5
+   util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bo)
+      pan_kmod_bo_put(*bo);
+   util_dynarray_fini(&cmdbuf->v5_bos);
+   util_dynarray_fini(&cmdbuf->v5_desc_sets);
+#endif
    panvk_pool_cleanup(&cmdbuf->desc_pool);
    panvk_pool_cleanup(&cmdbuf->tls_pool);
    panvk_pool_cleanup(&cmdbuf->varying_pool);
@@ -533,8 +588,8 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool, NULL,
-                   &desc_pool_props);
+   panvk_pool_init(&cmdbuf->desc_pool, device, &pool->desc_bo_pool,
+                   &pool->desc_big_bo_pool, &desc_pool_props);
 
    struct panvk_pool_properties tls_pool_props = {
       .create_flags =
@@ -557,10 +612,14 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
       .owns_bos = true,
       .needs_locking = false,
    };
-   panvk_pool_init(&cmdbuf->varying_pool, device, &pool->varying_bo_pool, NULL,
-                   &var_pool_props);
+   panvk_pool_init(&cmdbuf->varying_pool, device, &pool->varying_bo_pool,
+                   &pool->varying_big_bo_pool, &var_pool_props);
 
    list_inithead(&cmdbuf->batches);
+#if PAN_ARCH == 5
+   util_dynarray_init(&cmdbuf->v5_bos, NULL);
+   util_dynarray_init(&cmdbuf->v5_desc_sets, NULL);
+#endif
    *cmdbuf_out = &cmdbuf->vk;
    return VK_SUCCESS;
 }

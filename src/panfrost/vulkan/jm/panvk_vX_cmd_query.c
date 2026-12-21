@@ -248,6 +248,9 @@ panvk_per_arch(CmdCopyQueryPoolResults)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(panvk_query_pool, pool, queryPool);
    VK_FROM_HANDLE(panvk_buffer, dst_buffer, dstBuffer);
+#if PAN_ARCH == 5
+   panvk_v5_cmd_add_bo(cmd, dst_buffer->bo);
+#endif
 
    /* XXX: Do we really need that barrier when EndQuery already handle it? */
    if ((flags & VK_QUERY_RESULT_WAIT_BIT) && cmd->cur_batch != NULL) {

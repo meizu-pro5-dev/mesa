@@ -43,6 +43,10 @@ struct panvk_image {
 
    /* One image each for 2x 4x 8x 16x. We don't support more than 16x. */
    VkImage ms_imgs[4];
+
+   /* Midgard v5 lacks hardware CHECK_PAYLOAD_RANGE for AFBC textures; track
+    * whether superblock headers have been zero-initialized or overwritten. */
+   bool v5_afbc_initialized;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,

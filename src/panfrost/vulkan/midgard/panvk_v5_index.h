@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: MIT */
-/* GPU expansion of indexed vertex streams for Midgard v5 (adapted to Mesa 26.1). */
+/* Optimized GPU expansion of indexed vertex streams for Midgard v5 (Mesa 26.1). */
 #include "compiler/nir/nir_builder.h"
 #include "compiler/pan_compiler.h"
 #include "panvk_meta.h"
@@ -24,12 +24,18 @@ v5_index_input(nir_builder *b, unsigned offset, unsigned bits)
 
 static VkResult
 panvk_v5_index_shader(struct panvk_device *dev, unsigned index_size,
-                      bool restart, struct panvk_internal_shader **out)
+                      bool restart, bool need_vertex_ids, bool word32,
+                      struct panvk_internal_shader **out)
 {
    struct {
       enum panvk_meta_object_key_type type;
-      unsigned index_size, restart;
-   } key = {PANVK_META_OBJECT_KEY_V5_INDEX_GATHER_SHADER, index_size, restart};
+      unsigned index_size;
+      unsigned flags;
+   } key = {
+      PANVK_META_OBJECT_KEY_V5_INDEX_GATHER_SHADER,
+      index_size,
+      (restart ? 1u : 0u) | (need_vertex_ids ? 2u : 0u) | (word32 ? 4u : 0u),
+   };
    VkShaderEXT handle = (VkShaderEXT)vk_meta_lookup_object(
       &dev->meta, VK_OBJECT_TYPE_SHADER_EXT, &key, sizeof(key));
    if (handle) {
@@ -39,7 +45,7 @@ panvk_v5_index_shader(struct panvk_device *dev, unsigned index_size,
 
    nir_builder b = nir_builder_init_simple_shader(
       MESA_SHADER_COMPUTE, pan_get_nir_shader_compiler_options(5),
-      "panvk-index-expand-%u-%u", index_size, restart);
+      "panvk-index-expand-%u-%u", index_size, key.flags);
    b.shader->info.workgroup_size[0] = 64;
    b.shader->info.workgroup_size[1] = 1;
    b.shader->info.workgroup_size[2] = 1;
@@ -61,15 +67,23 @@ panvk_v5_index_shader(struct panvk_device *dev, unsigned index_size,
       : nir_imm_false(&b);
    nir_def *vertex = nir_iadd(&b, index, INDEX_INPUT(vertex_offset, 32));
    vertex = nir_bcsel(&b, is_restart, nir_imm_int(&b, 0), vertex);
-   nir_def *word_offset = nir_u2u64(&b, nir_imul_imm(&b, position, 4));
 
-   nir_push_if(&b, nir_ieq_imm(&b, record, 0));
-   nir_store_global(&b, vertex, nir_iadd(&b, INDEX_INPUT(vertex_ids, 64), word_offset),
-                    .align_mul = 4, .write_mask = 1);
-   nir_store_global(&b, nir_bcsel(&b, is_restart, nir_imm_int(&b, UINT32_MAX), position),
-                    nir_iadd(&b, INDEX_INPUT(expanded_indices, 64), word_offset),
-                    .align_mul = 4, .write_mask = 1);
-   nir_pop_if(&b, NULL);
+   if (need_vertex_ids || restart) {
+      nir_def *word_offset = nir_u2u64(&b, nir_imul_imm(&b, position, 4));
+      nir_push_if(&b, nir_ieq_imm(&b, record, 0));
+      if (need_vertex_ids) {
+         nir_store_global(&b, vertex,
+                          nir_iadd(&b, INDEX_INPUT(vertex_ids, 64), word_offset),
+                          .align_mul = 4, .write_mask = 1);
+      }
+      if (restart) {
+         nir_store_global(&b,
+                          nir_bcsel(&b, is_restart, nir_imm_int(&b, UINT32_MAX), position),
+                          nir_iadd(&b, INDEX_INPUT(expanded_indices, 64), word_offset),
+                          .align_mul = 4, .write_mask = 1);
+      }
+      nir_pop_if(&b, NULL);
+   }
 
    nir_push_if(&b, nir_ult(&b, record, INDEX_INPUT(record_count, 32)));
    nir_def *record_offset = nir_iadd_imm(&b,
@@ -84,25 +98,30 @@ panvk_v5_index_shader(struct panvk_device *dev, unsigned index_size,
    nir_def *destination = nir_iadd(&b, RECORD_INPUT(destination, 64),
       nir_u2u64(&b, nir_imul(&b, position, RECORD_INPUT(destination_stride, 32))));
    nir_def *size = RECORD_INPUT(size, 32);
+   nir_def *source_size = nir_u2u64(&b, RECORD_INPUT(source_size, 32));
 
-   nir_variable *byte = nir_local_variable_create(b.impl, glsl_uint_type(), "byte");
-   nir_store_var(&b, byte, nir_imm_int(&b, 0), 1);
+   const unsigned step = word32 ? 4 : 1;
+   const unsigned bits = word32 ? 32 : 8;
+
+   nir_variable *off_var = nir_local_variable_create(b.impl, glsl_uint_type(), "off");
+   nir_store_var(&b, off_var, nir_imm_int(&b, 0), 1);
    nir_push_loop(&b);
-   nir_def *offset = nir_load_var(&b, byte);
+   nir_def *offset = nir_load_var(&b, off_var);
    nir_break_if(&b, nir_uge(&b, offset, size));
    nir_def *source_byte = nir_iadd(&b, source_offset, nir_u2u64(&b, offset));
-   nir_def *out_of_bounds = nir_uge(&b, source_byte,
-      nir_u2u64(&b, RECORD_INPUT(source_size, 32)));
+   nir_def *out_of_bounds = nir_uge(&b, source_byte, source_size);
    nir_push_if(&b, nir_ior(&b, is_restart, out_of_bounds));
-   nir_def *zero = nir_imm_intN_t(&b, 0, 8);
+   nir_def *zero = nir_imm_intN_t(&b, 0, bits);
    nir_push_else(&b, NULL);
-   nir_def *loaded = nir_load_global(&b, 1, 8, nir_iadd(&b, source, nir_u2u64(&b, offset)),
-                                     .align_mul = 1);
+   nir_def *loaded = nir_load_global(&b, 1, bits,
+                                     nir_iadd(&b, source, nir_u2u64(&b, offset)),
+                                     .align_mul = step);
    nir_pop_if(&b, NULL);
    nir_def *value = nir_if_phi(&b, zero, loaded);
-   nir_store_global(&b, value, nir_iadd(&b, destination, nir_u2u64(&b, offset)),
-                    .align_mul = 1, .write_mask = 1);
-   nir_store_var(&b, byte, nir_iadd_imm(&b, offset, 1), 1);
+   nir_store_global(&b, value,
+                    nir_iadd(&b, destination, nir_u2u64(&b, offset)),
+                    .align_mul = step, .write_mask = 1);
+   nir_store_var(&b, off_var, nir_iadd_imm(&b, offset, step), 1);
    nir_pop_loop(&b, NULL);
    nir_pop_if(&b, NULL);
    nir_pop_if(&b, NULL);
@@ -139,7 +158,11 @@ panvk_v5_prepare_index_expansion(struct panvk_cmd_buffer *cmd,
    struct panvk_batch *batch = cmd->cur_batch;
    const struct vk_dynamic_graphics_state *dyns = &cmd->vk.dynamic_graphics_state;
    const struct vk_vertex_input_state *vi = dyns->vi;
+   const struct panvk_shader_variant *vs =
+      panvk_shader_hw_variant(cmd->state.gfx.vs.shader);
    uint32_t index_count = draw->info.vertex.count;
+   bool restart = dyns->ia.primitive_restart_enable;
+   bool need_vertex_ids = vs && vs->info.attribute_count > PAN_VERTEX_ID;
 
    struct panvk_index_inputs inputs = {
       .indices = draw->indices,
@@ -149,24 +172,36 @@ panvk_v5_prepare_index_expansion(struct panvk_cmd_buffer *cmd,
    if (index_count > UINT32_MAX / 4)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-   struct pan_ptr ids = panvk_cmd_alloc_dev_mem(cmd, varying, index_count * 4ull, 64);
-   struct pan_ptr indices = panvk_cmd_alloc_dev_mem(cmd, varying, index_count * 4ull, 64);
-   if (!ids.gpu || !indices.gpu)
-      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   if (need_vertex_ids) {
+      struct pan_ptr ids = panvk_cmd_alloc_dev_mem(cmd, varying, index_count * 4ull, 64);
+      if (!ids.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      inputs.vertex_ids = draw->v5_vertex_ids = ids.gpu;
+   }
+   struct pan_ptr indices = {0};
+   if (restart) {
+      indices = panvk_cmd_alloc_dev_mem(cmd, varying, index_count * 4ull, 64);
+      if (!indices.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      inputs.expanded_indices = indices.gpu;
+   }
 
-   inputs.vertex_ids = draw->v5_vertex_ids = ids.gpu;
-   inputs.expanded_indices = indices.gpu;
+   unsigned min_off[MAX_VBS];
+   for (unsigned i = 0; i < MAX_VBS; i++)
+      min_off[i] = UINT32_MAX;
 
    u_foreach_bit(attribute, vi->attributes_valid) {
       const struct vk_vertex_attribute_state *att = &vi->attributes[attribute];
       if (vi->bindings[att->binding].input_rate == VK_VERTEX_INPUT_RATE_INSTANCE)
          continue;
       unsigned size = vk_format_get_blocksize(att->format);
+      min_off[att->binding] = MIN2(min_off[att->binding], att->offset);
       draw->v5_gathered_strides[att->binding] =
          MAX2(draw->v5_gathered_strides[att->binding], att->offset + size);
       draw->v5_gather_mask |= BITFIELD_BIT(att->binding);
    }
 
+   bool all_word32 = true;
    u_foreach_bit(binding, draw->v5_gather_mask) {
       unsigned stride = ALIGN_POT(draw->v5_gathered_strides[binding], 4);
       uint64_t size = (uint64_t)stride * index_count;
@@ -177,28 +212,40 @@ panvk_v5_prepare_index_expansion(struct panvk_cmd_buffer *cmd,
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
       draw->v5_gathered_strides[binding] = stride;
       draw->v5_gathered_vbs[binding] = (struct panvk_attrib_buf){buffer.gpu, size};
-   }
 
-   u_foreach_bit(attribute, vi->attributes_valid) {
-      const struct vk_vertex_attribute_state *att = &vi->attributes[attribute];
-      unsigned binding = att->binding;
-      if (!(draw->v5_gather_mask & BITFIELD_BIT(binding)))
-         continue;
+      /* Coalesce all attributes of this vertex binding into ONE contiguous
+       * gather record (1 thread per vertex instead of 1 per attribute!). */
       if (inputs.record_count >= ARRAY_SIZE(inputs.records))
          return VK_ERROR_FEATURE_NOT_PRESENT;
       struct panvk_index_record *rec = &inputs.records[inputs.record_count++];
       const struct panvk_attrib_buf *source = &cmd->state.gfx.vb.bufs[binding];
-      rec->source = source->address + att->offset;
-      rec->source_size = source->size > att->offset ? source->size - att->offset : 0;
-      rec->destination = draw->v5_gathered_vbs[binding].address + att->offset;
+      unsigned off0 = min_off[binding];
+      unsigned copy_len = draw->v5_gathered_strides[binding] - off0;
+      rec->source = source->address + off0;
+      rec->source_size = source->size > off0 ? source->size - off0 : 0;
+      rec->destination = buffer.gpu + off0;
       rec->source_stride = dyns->vi_binding_strides[binding];
-      rec->destination_stride = draw->v5_gathered_strides[binding];
-      rec->size = vk_format_get_blocksize(att->format);
+      rec->destination_stride = stride;
+      rec->size = copy_len;
+
+      if ((rec->source & 3) || (rec->destination & 3) ||
+          (rec->source_stride & 3) || (rec->destination_stride & 3) ||
+          (rec->size & 3) || (rec->source_size & 3)) {
+         all_word32 = false;
+      }
    }
 
-   bool restart = dyns->ia.primitive_restart_enable;
+   /* If no per-vertex bindings, no vertex_ids, and no restart, no compute job needed! */
+   if (!inputs.record_count && !need_vertex_ids && !restart) {
+      draw->v5_index_job_id = 0;
+      draw->indices = 0;
+      draw->info.index.size = 0;
+      return VK_SUCCESS;
+   }
+
    struct panvk_internal_shader *shader;
-   VkResult result = panvk_v5_index_shader(dev, draw->info.index.size, restart, &shader);
+   VkResult result = panvk_v5_index_shader(dev, draw->info.index.size, restart,
+                                           need_vertex_ids, all_word32, &shader);
    if (result != VK_SUCCESS)
       return result;
 
@@ -234,7 +281,14 @@ panvk_v5_prepare_index_expansion(struct panvk_cmd_buffer *cmd,
    draw->v5_index_job_id = pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_COMPUTE,
                                           false, false, 0, 0, &job, false);
    batch->tlsinfo.tls.size = MAX2(batch->tlsinfo.tls.size, shader->info.tls_size);
-   draw->indices = indices.gpu;
-   draw->info.index.size = 4;
+   if (restart) {
+      draw->indices = indices.gpu;
+      draw->info.index.size = 4;
+   } else {
+      /* Without primitive restart, vertices are already packed sequentially
+       * 0..index_count-1, so let TILER_JOB draw directly with INDEX_TYPE_NONE! */
+      draw->indices = 0;
+      draw->info.index.size = 0;
+   }
    return VK_SUCCESS;
 }

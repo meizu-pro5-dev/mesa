@@ -13,9 +13,17 @@
 #define PANVK_MAX_BUFFER_SIZE UINT32_MAX
 
 struct panvk_priv_bo;
+struct panvk_device_memory;
+struct pan_kmod_bo;
 
 struct panvk_buffer {
    struct vk_buffer vk;
+   struct pan_kmod_bo *bo;
+   struct panvk_device_memory *mem;
+   uint64_t mem_offset;
+   void *v5_ib_shadow;
+   uint64_t v5_ib_shadow_size;
+   bool v5_gpu_written;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_buffer, vk.base, VkBuffer,

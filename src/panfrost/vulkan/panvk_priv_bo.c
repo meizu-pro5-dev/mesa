@@ -162,6 +162,13 @@ panvk_priv_bo_destroy(struct panvk_priv_bo *priv_bo)
 }
 
 void
+panvk_priv_bo_remove_residency(struct panvk_priv_bo *priv_bo)
+{
+   if (priv_bo)
+      panvk_device_remove_resident_bo(priv_bo->dev, &priv_bo->residency);
+}
+
+void
 panvk_priv_bo_unref(struct panvk_priv_bo *priv_bo)
 {
    if (!priv_bo || p_atomic_dec_return(&priv_bo->refcnt))

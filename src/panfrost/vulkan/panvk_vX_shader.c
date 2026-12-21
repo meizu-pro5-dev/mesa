@@ -1045,6 +1045,12 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       }
       nir_progress(true, nir_shader_get_entrypoint(nir),
                    nir_metadata_control_flow);
+      nir->info.num_ubos = MAX2(nir->info.num_ubos, push_ubo + 1);
+      if ((nir->info.stage == MESA_SHADER_VERTEX ||
+           nir->info.stage == MESA_SHADER_FRAGMENT) &&
+          push_ubo < 32) {
+         input.pushable_ubos = BITFIELD_BIT(push_ubo);
+      }
    }
    input.fau_consts.max_amount = 0;
 #else

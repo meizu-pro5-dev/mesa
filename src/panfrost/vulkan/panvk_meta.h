@@ -223,4 +223,10 @@ void panvk_per_arch(cmd_transition_image_layout)(
    VkCommandBuffer _cmdbuf,
    const VkImageMemoryBarrier2 *barrier);
 
+#if PAN_ARCH == 5
+struct panvk_image;
+void panvk_v5_ensure_afbc_init(struct panvk_cmd_buffer *cmdbuf,
+                               struct panvk_image *img);
+#endif
+
 #endif

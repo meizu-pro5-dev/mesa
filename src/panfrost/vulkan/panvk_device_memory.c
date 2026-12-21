@@ -212,7 +212,14 @@ panvk_AllocateMemory(VkDevice _device,
    p_atomic_add(&physical_device->memory.heap_used,
                 (uint64_t)pan_kmod_bo_size(mem->bo));
 
-   panvk_device_add_resident_bo(device, &mem->residency, mem->bo);
+   /* Only non-external BDA memory needs device-global residency; all regular
+    * buffers/images and external AHB/dmabuf imports are tracked per-cmdbuf /
+    * per-batch to avoid panfrost_ioctl_submit dma_resv lock storms and
+    * cross-process SurfaceFlinger<->app swapchain serialization. */
+   if (!fd_info && !can_be_exported &&
+       (mem->vk.alloc_flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) {
+      panvk_device_add_resident_bo(device, &mem->residency, mem->bo);
+   }
    *pMem = panvk_device_memory_to_handle(mem);
 
    return VK_SUCCESS;

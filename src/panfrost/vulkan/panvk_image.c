@@ -60,7 +60,20 @@ panvk_image_can_use_afbc(
     * GetPhysicalDeviceImageFormatProperties2() and we don't have enough
     * information to conduct a full image property check in this context.
     */
-   return arch >= 6 && !PANVK_DEBUG(NO_AFBC) &&
+   if (arch == 5) {
+      /* On Midgard v5, restrict AFBC to internal 2D optimal color render
+       * targets so offscreen blur/UI/glass passes cut LPDDR4 bandwidth while
+       * pure sampled/atlas textures stay U-interleaved. */
+      if (!(usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+          vk_format_is_depth_or_stencil(fmt) ||
+          type != VK_IMAGE_TYPE_2D ||
+          tiling != VK_IMAGE_TILING_OPTIMAL ||
+          (flags & (VK_IMAGE_CREATE_ALIAS_BIT |
+                    VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)))
+         return false;
+   }
+
+   return arch >= 5 && !PANVK_DEBUG(NO_AFBC) &&
           !(usage &
             (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT)) &&
           pan_query_afbc(&phys_dev->kmod.dev->props) &&
@@ -208,9 +221,23 @@ panvk_image_can_use_mod(struct panvk_image *image,
           image->vk.tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT);
 
    if (drm_is_afbc(mod)) {
-      /* AFBC explicitly disabled or unsupported on Midgard v5. */
-      if (arch <= 5 || PANVK_DEBUG(NO_AFBC))
+      /* AFBC explicitly disabled or unsupported on arch < 5. */
+      if (arch < 5 || PANVK_DEBUG(NO_AFBC))
          return false;
+
+      if (arch == 5) {
+         if (image->vk.tiling != VK_IMAGE_TILING_OPTIMAL ||
+             !(image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ||
+             vk_format_is_depth_or_stencil(image->vk.format) ||
+             image->vk.image_type != VK_IMAGE_TYPE_2D ||
+             image->vk.samples != 1 || image->vk.mip_levels != 1 ||
+             image->vk.array_layers != 1 ||
+             image->vk.extent.width < 64 || image->vk.extent.height < 64 ||
+             image->vk.external_handle_types != 0 ||
+             (iusage && (iusage->wsi || iusage->legacy_scanout)) ||
+             (image->vk.create_flags & VK_IMAGE_CREATE_ALIAS_BIT))
+            return false;
+      }
 
       /* Can't do AFBC if store/host copy is requested. */
       if ((image->vk.usage | image->vk.stencil_usage) &
@@ -1262,6 +1289,18 @@ panvk_image_bind(struct panvk_device *dev,
    } else {
       for (unsigned plane = 0; plane < image->plane_count; plane++)
          panvk_image_plane_bind_mem(dev, &image->planes[plane], mem, offset);
+   }
+
+   image->v5_afbc_initialized = false;
+   if (drm_is_afbc(image->vk.drm_format_mod) && image->plane_count == 1 &&
+       mem->addr.host) {
+      uint64_t hdr_sz =
+         image->planes[0].plane.layout.slices[0].afbc.header.surface_size_B;
+      uint64_t bo_sz = pan_kmod_bo_size(mem->bo);
+      if (hdr_sz > 0 && offset + hdr_sz <= bo_sz) {
+         memset((uint8_t *)mem->addr.host + offset, 0, hdr_sz);
+         image->v5_afbc_initialized = true;
+      }
    }
 
    if (!!(image->vk.create_flags &

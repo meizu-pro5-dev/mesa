@@ -154,6 +154,9 @@ struct panvk_cmd_graphics_state {
       struct panvk_shader_desc_state desc;
       uint64_t blend_descs[MAX_RTS];
       uint64_t push_uniforms;
+#if PAN_ARCH == 5
+      uint64_t v5_push_regs;
+#endif
       bool required;
 #if PAN_ARCH < 9
       uint64_t rsd;
@@ -164,6 +167,9 @@ struct panvk_cmd_graphics_state {
       const struct panvk_shader *shader;
       struct panvk_shader_desc_state desc;
       uint64_t push_uniforms;
+#if PAN_ARCH == 5
+      uint64_t v5_push_regs;
+#endif
 #if PAN_ARCH < 9
       uint64_t attribs;
       uint64_t attrib_bufs;
@@ -171,6 +177,9 @@ struct panvk_cmd_graphics_state {
       uint64_t indirect_attrib_bufs_infos;
       uint64_t indirect_varying_bufs_infos;
       bool previous_draw_was_indirect;
+#if PAN_ARCH == 5
+      bool v5_prev_deindexed;
+#endif
 #endif
    } vs;
 
@@ -190,6 +199,10 @@ struct panvk_cmd_graphics_state {
       uint64_t dev_addr;
       uint64_t size;
       uint8_t index_size;
+#if PAN_ARCH == 5
+      struct panvk_buffer *buf;
+      uint64_t buf_offset;
+#endif
    } ib;
 
    struct {

@@ -7,6 +7,8 @@
 #include "util/list.h"
 
 struct panvk_device;
+struct panvk_cmd_buffer;
+struct panvk_descriptor_set;
 struct pan_kmod_bo;
 
 struct panvk_resident_bo {
@@ -28,5 +30,9 @@ VkResult panvk_device_snapshot_bos(struct panvk_device *dev,
                                    struct panvk_bo_snapshot *snapshot);
 void panvk_device_finish_bo_snapshot(struct panvk_device *dev,
                                      struct panvk_bo_snapshot *snapshot);
+void panvk_v5_cmd_add_bo(struct panvk_cmd_buffer *cmdbuf,
+                         struct pan_kmod_bo *bo);
+void panvk_v5_cmd_add_desc_set(struct panvk_cmd_buffer *cmdbuf,
+                               const struct panvk_descriptor_set *set);
 
 #endif

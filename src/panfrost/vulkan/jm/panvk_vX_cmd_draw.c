@@ -20,7 +20,9 @@
 #if PAN_ARCH >= 6
 #include "panvk_cmd_precomp.h"
 #endif
+#include "panvk_buffer.h"
 #include "panvk_device.h"
+#include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
@@ -35,6 +37,7 @@
 struct libpan_draw_helper_attrib_buf_info;
 struct libpan_draw_helper_attrib_info;
 #endif
+#include "pan_afbc.h"
 #include "pan_desc.h"
 #include "pan_earlyzs.h"
 #include "pan_encoder.h"
@@ -50,6 +53,7 @@ struct libpan_draw_helper_attrib_info;
 struct panvk_draw_data {
 #if PAN_ARCH == 5
    bool v5_deindexed;
+   int32_t v5_base_vertex_offset;
    uint64_t v5_vertex_ids;
    unsigned v5_index_job_id, v5_gather_mask;
    struct panvk_attrib_buf v5_gathered_vbs[MAX_VBS];
@@ -706,7 +710,10 @@ panvk_draw_prepare_vs_attribs(struct panvk_cmd_buffer *cmdbuf,
       is_indirect_draw(draw) != cmdbuf->state.gfx.vs.previous_draw_was_indirect;
 
 #if PAN_ARCH == 5
-   dirty = true;
+   if (draw->v5_deindexed || cmdbuf->state.gfx.vs.v5_prev_deindexed ||
+       gfx_state_dirty(cmdbuf, VS) || draw->info.instance.count > 1 ||
+       draw->info.instance.base != 0)
+      dirty = true;
 #endif
    if (!dirty)
       return VK_SUCCESS;
@@ -967,9 +974,14 @@ panvk_emit_vertex_dcd(struct panvk_cmd_buffer *cmdbuf,
 
 #if PAN_ARCH == 5
       panvk_v5_bind_push_ubo(cmdbuf, vs, &cmdbuf->state.gfx.vs.desc, cmdbuf->state.gfx.vs.push_uniforms);
-#endif
+      cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
+      cfg.push_uniforms = cmdbuf->state.gfx.vs.v5_push_regs
+                             ? cmdbuf->state.gfx.vs.v5_push_regs
+                             : cmdbuf->state.gfx.vs.push_uniforms;
+#else
       cfg.uniform_buffers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
       cfg.push_uniforms = cmdbuf->state.gfx.vs.push_uniforms;
+#endif
       cfg.textures = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
       cfg.samplers = vs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
    }
@@ -1067,10 +1079,9 @@ panvk_emit_tiler_primitive(struct panvk_cmd_buffer *cmdbuf,
 
       if (draw->info.index.size) {
 #if PAN_ARCH == 5
-         if (draw->v5_deindexed) {
-            cfg.indices = draw->indices;
-            cfg.base_vertex_offset = 0;
-         }
+         cfg.indices = draw->indices;
+         cfg.base_vertex_offset =
+            draw->v5_deindexed ? 0 : draw->v5_base_vertex_offset;
 #endif
          switch (draw->info.index.size) {
          case 4:
@@ -1194,7 +1205,9 @@ panvk_emit_tiler_dcd(struct panvk_cmd_buffer *cmdbuf,
          panvk_v5_bind_push_ubo(cmdbuf, fs_var, &cmdbuf->state.gfx.fs.desc,
                                 cmdbuf->state.gfx.fs.push_uniforms);
          cfg.uniform_buffers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_UBO];
-         cfg.push_uniforms = cmdbuf->state.gfx.fs.push_uniforms;
+         cfg.push_uniforms = cmdbuf->state.gfx.fs.v5_push_regs
+                                ? cmdbuf->state.gfx.fs.v5_push_regs
+                                : cmdbuf->state.gfx.fs.push_uniforms;
          cfg.textures = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_TEXTURE];
          cfg.samplers = fs_desc_state->tables[PANVK_BIFROST_DESC_TABLE_SAMPLER];
       }
@@ -1668,12 +1681,23 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
             panvk_draw_prepare_tiler_job(cmdbuf, draw);
             pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false, false,
                            vjob_id, 0, &draw->jobs.tiler, false);
+#if PAN_ARCH == 5
+            uint64_t verts = (uint64_t)draw->info.vertex.count *
+                             MAX2(draw->info.instance.count, 1u);
+            uint64_t sum =
+               (uint64_t)batch->tiler.ctx.midgard.vertex_count + verts;
+            batch->tiler.ctx.midgard.vertex_count =
+               sum > UINT32_MAX ? UINT32_MAX : (uint32_t)sum;
+#endif
          }
       }
    }
 
    clear_dirty_after_draw(cmdbuf);
    cmdbuf->state.gfx.vs.previous_draw_was_indirect = false;
+#if PAN_ARCH == 5
+   cmdbuf->state.gfx.vs.v5_prev_deindexed = draw->v5_deindexed;
+#endif
 }
 
 #if PAN_ARCH >= 6
@@ -2021,13 +2045,108 @@ panvk_per_arch(CmdDrawIndexed)(VkCommandBuffer commandBuffer,
       return;
 
 #if PAN_ARCH == 5
+   const uint8_t index_size = cmdbuf->state.gfx.ib.index_size;
+   const uint64_t ib_byte_off = (uint64_t)firstIndex * index_size;
+   const uint64_t ib_bytes = (uint64_t)indexCount * index_size;
+   struct panvk_buffer *ib_buf = cmdbuf->state.gfx.ib.buf;
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+
+   /* Fast Path A: Native Midgard hardware indexed draw (zero compute shader,
+    * zero VB gather, zero pipeline stall) using CPU shadow copy of static
+    * DEVICE_LOCAL IBs or persistently mapped host-visible IBs + O(1) cache. */
+   if (!dyns->ia.primitive_restart_enable && instanceCount == 1 &&
+       (index_size == 2 || index_size == 4) && indexCount <= 65536 &&
+       ib_buf && !ib_buf->v5_gpu_written &&
+       ib_byte_off + ib_bytes <= cmdbuf->state.gfx.ib.size) {
+      const uint8_t *ptr = NULL;
+      if (ib_buf->v5_ib_shadow) {
+         uint64_t s_off = cmdbuf->state.gfx.ib.buf_offset + ib_byte_off;
+         if (s_off + ib_bytes <= ib_buf->v5_ib_shadow_size)
+            ptr = (const uint8_t *)ib_buf->v5_ib_shadow + s_off;
+      } else if (ib_buf->mem && ib_buf->mem->addr.host) {
+         uint64_t host_off =
+            ib_buf->mem_offset + cmdbuf->state.gfx.ib.buf_offset + ib_byte_off;
+         if (host_off + ib_bytes <= pan_kmod_bo_size(ib_buf->mem->bo))
+            ptr = (const uint8_t *)ib_buf->mem->addr.host + host_off;
+      }
+      if (ptr) {
+         const uint64_t ib_addr = cmdbuf->state.gfx.ib.dev_addr + ib_byte_off;
+         uint32_t min_idx = UINT32_MAX, max_idx = 0;
+         bool cache_hit = false;
+         if (ib_buf->v5_ib_shadow) {
+            for (uint8_t c = 0; c < cmdbuf->v5_ib_cache_count; c++) {
+               if (cmdbuf->v5_ib_cache[c].ib_addr == ib_addr &&
+                   cmdbuf->v5_ib_cache[c].count == indexCount &&
+                   cmdbuf->v5_ib_cache[c].index_size == index_size) {
+                  min_idx = cmdbuf->v5_ib_cache[c].min_idx;
+                  max_idx = cmdbuf->v5_ib_cache[c].max_idx;
+                  cache_hit = true;
+                  break;
+               }
+            }
+         }
+         if (!cache_hit) {
+            if (index_size == 2) {
+               const uint16_t *p16 = (const uint16_t *)ptr;
+               for (uint32_t i = 0; i < indexCount; i++) {
+                  uint32_t v = p16[i];
+                  if (v < min_idx) min_idx = v;
+                  if (v > max_idx) max_idx = v;
+               }
+            } else {
+               const uint32_t *p32 = (const uint32_t *)ptr;
+               for (uint32_t i = 0; i < indexCount; i++) {
+                  uint32_t v = p32[i];
+                  if (v < min_idx) min_idx = v;
+                  if (v > max_idx) max_idx = v;
+               }
+            }
+            if (ib_buf->v5_ib_shadow) {
+               uint8_t slot = cmdbuf->v5_ib_cache_next;
+               cmdbuf->v5_ib_cache[slot].ib_addr = ib_addr;
+               cmdbuf->v5_ib_cache[slot].count = indexCount;
+               cmdbuf->v5_ib_cache[slot].index_size = index_size;
+               cmdbuf->v5_ib_cache[slot].min_idx = min_idx;
+               cmdbuf->v5_ib_cache[slot].max_idx = max_idx;
+               cmdbuf->v5_ib_cache_next = (slot + 1) & 15;
+               if (cmdbuf->v5_ib_cache_count < 16)
+                  cmdbuf->v5_ib_cache_count++;
+            }
+         }
+         int64_t raw_off = (int64_t)min_idx + (int64_t)vertexOffset;
+         uint64_t vrange = (uint64_t)max_idx - (uint64_t)min_idx + 1;
+         if (raw_off >= 0 && raw_off <= INT32_MAX &&
+             min_idx <= (uint32_t)INT32_MAX && vrange <= 65536) {
+            struct panvk_draw_data draw = {
+               .v5_deindexed = false,
+               .v5_base_vertex_offset = -(int32_t)min_idx,
+               .indices = cmdbuf->state.gfx.ib.dev_addr + ib_byte_off,
+               .info = {
+                  .index.size = index_size,
+                  .index.offset = (uint32_t)ib_byte_off,
+                  .vertex.count = indexCount,
+                  .vertex.base = vertexOffset,
+                  .vertex.raw_offset = (uint32_t)raw_off,
+                  .instance.count = instanceCount,
+                  .instance.base = firstInstance,
+               },
+               .vertex_range = (uint32_t)vrange,
+               .padded_vertex_count =
+                  padded_vertex_count(cmdbuf, (uint32_t)vrange, instanceCount),
+            };
+            panvk_cmd_draw(cmdbuf, &draw);
+            return;
+         }
+      }
+   }
+
    struct panvk_draw_data draw = {
       .v5_deindexed = true,
-      .indices = cmdbuf->state.gfx.ib.dev_addr +
-                 (uint64_t)firstIndex * cmdbuf->state.gfx.ib.index_size,
+      .indices = cmdbuf->state.gfx.ib.dev_addr + ib_byte_off,
       .info = {
-         .index.size = cmdbuf->state.gfx.ib.index_size,
-         .index.offset = firstIndex * cmdbuf->state.gfx.ib.index_size,
+         .index.size = index_size,
+         .index.offset = (uint32_t)ib_byte_off,
          .vertex.count = indexCount,
          .vertex.base = vertexOffset,
          .vertex.raw_offset = 0,
@@ -2149,6 +2268,44 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
        */
       if (cmdbuf->cur_batch)
          panvk_per_arch(cmd_close_batch)(cmdbuf);
+
+#if PAN_ARCH == 5
+      if (!resuming && cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY) {
+         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+            const VkRenderingAttachmentInfo *att =
+               &pRenderingInfo->pColorAttachments[i];
+            if (att->imageView != VK_NULL_HANDLE) {
+               VK_FROM_HANDLE(panvk_image_view, iview, att->imageView);
+               struct panvk_image *img =
+                  container_of(iview->vk.image, struct panvk_image, vk);
+               if (drm_is_afbc(img->vk.drm_format_mod) &&
+                   !img->v5_afbc_initialized) {
+                  bool full_overwrite =
+                     pRenderingInfo->renderArea.offset.x == 0 &&
+                     pRenderingInfo->renderArea.offset.y == 0 &&
+                     pRenderingInfo->renderArea.extent.width >= img->vk.extent.width &&
+                     pRenderingInfo->renderArea.extent.height >= img->vk.extent.height &&
+                     (att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                      att->loadOp == VK_ATTACHMENT_LOAD_OP_DONT_CARE) &&
+                     att->storeOp == VK_ATTACHMENT_STORE_OP_STORE;
+                  if (full_overwrite)
+                     img->v5_afbc_initialized = true;
+                  else
+                     panvk_v5_ensure_afbc_init(cmdbuf, img);
+               }
+            }
+            if (att->resolveImageView != VK_NULL_HANDLE &&
+                att->resolveMode != VK_RESOLVE_MODE_NONE) {
+               VK_FROM_HANDLE(panvk_image_view, rview, att->resolveImageView);
+               struct panvk_image *rimg =
+                  container_of(rview->vk.image, struct panvk_image, vk);
+               if (drm_is_afbc(rimg->vk.drm_format_mod) &&
+                   !rimg->v5_afbc_initialized)
+                  panvk_v5_ensure_afbc_init(cmdbuf, rimg);
+            }
+         }
+      }
+#endif
 
       panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
       cmdbuf->state.gfx.render.fb.needs_load = !resuming;

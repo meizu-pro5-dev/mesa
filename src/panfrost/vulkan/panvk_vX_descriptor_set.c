@@ -27,6 +27,7 @@
 #include "panvk_descriptor_set.h"
 #include "panvk_descriptor_set_layout.h"
 #include "panvk_device.h"
+#include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
 #include "panvk_image.h"
 #include "panvk_image_view.h"
@@ -78,6 +79,27 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
                       (desc), PANVK_DESCRIPTOR_SIZE);                          \
    } while (0)
 
+#if PAN_ARCH == 5
+static inline void
+v5_set_desc_bo(struct panvk_descriptor_set *set, uint32_t binding,
+               uint32_t elem, struct panvk_subdesc_info subdesc,
+               struct pan_kmod_bo *bo)
+{
+   if (set->v5_push_cmd) {
+      if (bo)
+         panvk_v5_cmd_add_bo(set->v5_push_cmd, bo);
+      return;
+   }
+   if (!set->v5_bos)
+      return;
+   const struct panvk_descriptor_set_binding_layout *binding_layout =
+      &set->layout->bindings[binding];
+   uint32_t index = panvk_get_desc_index(binding_layout, elem, subdesc);
+   if (index < set->desc_count)
+      set->v5_bos[index] = bo;
+}
+#endif
+
 #if PAN_ARCH >= 9
 #define write_nulldesc(set, binding, elem, subdesc)                            \
    do {                                                                        \
@@ -85,6 +107,11 @@ write_desc_data(struct panvk_descriptor_set *set, uint32_t binding,
       pan_pack(&null_desc, NULL_DESCRIPTOR, cfg)                               \
          ;                                                                     \
       write_desc(set, binding, elem, &null_desc, (subdesc));                   \
+   } while (0)
+#elif PAN_ARCH == 5
+#define write_nulldesc(set, binding, elem, subdesc)                            \
+   do {                                                                        \
+      v5_set_desc_bo((set), (binding), (elem), (subdesc), NULL);               \
    } while (0)
 #else
 #define write_nulldesc(set, binding, elem, subdesc)                            \
@@ -146,6 +173,11 @@ write_image_view_desc(struct panvk_descriptor_set *set,
    }
 
    VK_FROM_HANDLE(panvk_image_view, view, pImageInfo->imageView);
+#if PAN_ARCH == 5
+   struct panvk_image *image =
+      container_of(view->vk.image, struct panvk_image, vk);
+   uint8_t base_plane = panvk_image_view_plane_index(view);
+#endif
 
    uint8_t plane_count = vk_format_get_plane_count(view->vk.format);
    for (uint8_t plane = 0; plane < plane_count; plane++) {
@@ -162,6 +194,15 @@ write_image_view_desc(struct panvk_descriptor_set *set,
                     NO_SUBDESC);
       else
          write_desc(set, binding, elem, &view->descs.tex[plane], subdesc);
+#if PAN_ARCH == 5
+      uint8_t img_plane = MIN2(base_plane + plane, image->plane_count - 1);
+      struct pan_kmod_bo *bo =
+         image->planes[img_plane].mem ? image->planes[img_plane].mem->bo : NULL;
+      v5_set_desc_bo(set, binding, elem,
+                     type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ? NO_SUBDESC
+                                                              : subdesc,
+                     bo);
+#endif
 #endif
    }
 }
@@ -179,6 +220,15 @@ write_buffer_desc(struct panvk_descriptor_set *set,
    VK_FROM_HANDLE(panvk_buffer, buffer, info->buffer);
    const uint64_t range = panvk_buffer_range(buffer, info->offset, info->range);
    assert(range <= UINT32_MAX);
+#if PAN_ARCH == 5
+   if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
+      buffer->v5_gpu_written = true;
+      free(buffer->v5_ib_shadow);
+      buffer->v5_ib_shadow = NULL;
+      buffer->v5_ib_shadow_size = 0;
+   }
+   v5_set_desc_bo(set, binding, elem, NO_SUBDESC, buffer->bo);
+#endif
 
 #if PAN_ARCH < 9
    if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
@@ -224,12 +274,19 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
    /* Default to memory sink (OOB address) */
    uint64_t dev_addr = 0x8ull << 60;
    uint64_t range = 0;
+#if PAN_ARCH == 5
+   struct pan_kmod_bo *bo = NULL;
+#endif
 
    if (info->buffer != VK_NULL_HANDLE) {
       VK_FROM_HANDLE(panvk_buffer, buffer, info->buffer);
 
       dev_addr = panvk_buffer_gpu_ptr(buffer, info->offset);
       range = panvk_buffer_range(buffer, info->offset, info->range);
+#if PAN_ARCH == 5
+      buffer->v5_gpu_written = true;
+      bo = buffer->bo;
+#endif
    }
 
    const struct panvk_descriptor_set_binding_layout *binding_layout =
@@ -241,6 +298,11 @@ write_dynamic_buffer_desc(struct panvk_descriptor_set *set,
 
    set->dyn_bufs[dyn_buf_idx].dev_addr = dev_addr;
    set->dyn_bufs[dyn_buf_idx].size = range;
+#if PAN_ARCH == 5
+   set->dyn_bufs[dyn_buf_idx].bo = bo;
+   if (set->v5_push_cmd && bo)
+      panvk_v5_cmd_add_bo(set->v5_push_cmd, bo);
+#endif
 }
 
 static void
@@ -254,6 +316,13 @@ write_buffer_view_desc(struct panvk_descriptor_set *set,
    }
 
    VK_FROM_HANDLE(panvk_buffer_view, view, bufferView);
+#if PAN_ARCH == 5
+   struct panvk_buffer *buf =
+      container_of(view->vk.buffer, struct panvk_buffer, vk);
+   if (type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER)
+      buf->v5_gpu_written = true;
+   v5_set_desc_bo(set, binding, elem, NO_SUBDESC, buf->bo);
+#endif
 
 #if PAN_ARCH < 9
    struct {
@@ -299,6 +368,10 @@ panvk_desc_pool_free_set(struct panvk_descriptor_pool *pool,
       struct panvk_descriptor_set_layout *set_layout =
          (struct panvk_descriptor_set_layout *)set->layout;
 
+#if PAN_ARCH == 5
+      free(set->v5_bos);
+      set->v5_bos = NULL;
+#endif
       vk_descriptor_set_layout_unref(pool->base.device, &set_layout->vk);
       vk_object_base_finish(&set->base);
       memset(set, 0, sizeof(*set));
@@ -557,6 +630,10 @@ panvk_desc_pool_allocate_set(struct panvk_descriptor_pool *pool,
    set->pool = pool;
    set->layout = layout;
    set->desc_count = num_descs;
+#if PAN_ARCH == 5
+   set->v5_bos = num_descs ? calloc(num_descs, sizeof(struct pan_kmod_bo *)) : NULL;
+   set->v5_push_cmd = NULL;
+#endif
    if (pool->desc_bo) {
       set->descs.dev = descs_dev_addr;
       set->descs.host =
@@ -768,6 +845,20 @@ panvk_descriptor_set_copy(const VkCopyDescriptorSet *copy)
             PANVK_DESCRIPTOR_SIZE * panvk_get_desc_stride(src_binding_layout);
          write_desc_data(dst_set, copy->dstBinding, copy->dstArrayElement + i,
                          NO_SUBDESC, 0, src, copy_size);
+#if PAN_ARCH == 5
+         if (src_set->v5_bos && dst_set->v5_bos) {
+            uint32_t stride = panvk_get_desc_stride(src_binding_layout);
+            uint32_t src_idx = panvk_get_desc_index(
+               src_binding_layout, copy->srcArrayElement + i, NO_SUBDESC);
+            uint32_t dst_idx = panvk_get_desc_index(
+               dst_binding_layout, copy->dstArrayElement + i, NO_SUBDESC);
+            for (uint32_t k = 0; k < stride; k++) {
+               if (src_idx + k < src_set->desc_count &&
+                   dst_idx + k < dst_set->desc_count)
+                  dst_set->v5_bos[dst_idx + k] = src_set->v5_bos[src_idx + k];
+            }
+         }
+#endif
       }
       break;
 

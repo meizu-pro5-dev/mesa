@@ -408,6 +408,14 @@ panvk_per_arch(CmdBindDescriptorSets2KHR)(
 
       compute_state_set_dirty(cmdbuf, DESC_STATE);
    }
+#if PAN_ARCH == 5
+   for (uint32_t i = 0; i < pBindDescriptorSetsInfo->descriptorSetCount; i++) {
+      VK_FROM_HANDLE(panvk_descriptor_set, set,
+                     pBindDescriptorSetsInfo->pDescriptorSets[i]);
+      if (set)
+         panvk_v5_cmd_add_desc_set(cmdbuf, set);
+   }
+#endif
 }
 
 static void
@@ -427,11 +435,17 @@ push_desc_set_write(struct panvk_cmd_buffer *cmd,
 
    push_set->layout = set_layout;
    push_set->desc_count = set_layout->desc_count;
+#if PAN_ARCH == 5
+   push_set->v5_push_cmd = cmd;
+#endif
 
    for (uint32_t i = 0; i < info->descriptorWriteCount; i++)
       panvk_per_arch(descriptor_set_write)(push_set,
                                            &info->pDescriptorWrites[i], true);
 
+#if PAN_ARCH == 5
+   push_set->v5_push_cmd = NULL;
+#endif
    push_set->descs.dev = 0;
    push_set->layout = NULL;
 }
@@ -480,10 +494,16 @@ panvk_per_arch(CmdPushDescriptorSetWithTemplate2KHR)(
 
    push_set->layout = set_layout;
    push_set->desc_count = set_layout->desc_count;
+#if PAN_ARCH == 5
+   push_set->v5_push_cmd = cmdbuf;
+#endif
 
    panvk_per_arch(descriptor_set_write_template)(
       push_set, template, pPushDescriptorSetWithTemplateInfo->pData, true);
 
+#if PAN_ARCH == 5
+   push_set->v5_push_cmd = NULL;
+#endif
    push_set->descs.dev = 0;
    push_set->layout = NULL;
 

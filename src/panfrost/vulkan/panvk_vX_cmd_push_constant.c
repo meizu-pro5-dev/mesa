@@ -14,6 +14,9 @@ panvk_per_arch(cmd_prepare_push_uniforms)(
 {
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    uint64_t *push_ptr;
+#if PAN_ARCH == 5
+   uint64_t *push_regs_ptr = NULL;
+#endif
 
    switch (shader->info.stage) {
    case MESA_SHADER_COMPUTE:
@@ -25,11 +28,17 @@ panvk_per_arch(cmd_prepare_push_uniforms)(
       if (!gfx_state_dirty(cmdbuf, VS_PUSH_UNIFORMS))
          return VK_SUCCESS;
       push_ptr = &cmdbuf->state.gfx.vs.push_uniforms;
+#if PAN_ARCH == 5
+      push_regs_ptr = &cmdbuf->state.gfx.vs.v5_push_regs;
+#endif
       break;
    case MESA_SHADER_FRAGMENT:
       if (!gfx_state_dirty(cmdbuf, FS_PUSH_UNIFORMS))
          return VK_SUCCESS;
       push_ptr = &cmdbuf->state.gfx.fs.push_uniforms;
+#if PAN_ARCH == 5
+      push_regs_ptr = &cmdbuf->state.gfx.fs.v5_push_regs;
+#endif
       break;
    default:
       assert(!"Invalid stage");
@@ -38,6 +47,10 @@ panvk_per_arch(cmd_prepare_push_uniforms)(
 
    if (!shader->fau.total_count) {
       *push_ptr = 0;
+#if PAN_ARCH == 5
+      if (push_regs_ptr)
+         *push_regs_ptr = 0;
+#endif
       return VK_SUCCESS;
    }
 
@@ -61,7 +74,16 @@ panvk_per_arch(cmd_prepare_push_uniforms)(
    uint64_t *common = (uint64_t *)&common_inner;
 
    uint64_t *push_consts = cmdbuf->state.push_constants.data;
+#if PAN_ARCH == 5
+   /* Pack into L1-cached stack memory first to avoid uncached write-combine
+    * readbacks when extracting hardware uniform registers u0..u15. */
+   uint64_t stack_faus[64];
+   const bool use_stack =
+      push_regs_ptr && repeat_count == 1 && shader->fau.total_count <= 64;
+   uint64_t *faus = use_stack ? stack_faus : (uint64_t *)push_uniforms.cpu;
+#else
    uint64_t *faus = push_uniforms.cpu;
+#endif
    uint32_t w, fau = 0;
 
    for (uint32_t r = 0; r < repeat_count; r++) {
@@ -88,7 +110,32 @@ panvk_per_arch(cmd_prepare_push_uniforms)(
       assert(fau % shader->fau.total_count == 0);
    }
 
+#if PAN_ARCH == 5
+   if (use_stack)
+      memcpy(push_uniforms.cpu, stack_faus, fau * sizeof(uint64_t));
+#endif
+
    *push_ptr = push_uniforms.gpu;
+#if PAN_ARCH == 5
+   if (push_regs_ptr) {
+      if (shader->info.push.count > 0) {
+         uint32_t reg_bytes = ALIGN_POT(shader->info.push.count * 4u, 16u);
+         struct pan_ptr regs = panvk_cmd_alloc_dev_mem(cmdbuf, desc, reg_bytes, 16);
+         if (!regs.gpu)
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+         const uint32_t *src_w = (const uint32_t *)faus;
+         const uint32_t valid_bytes = fau * sizeof(uint64_t);
+         uint32_t *dst_w = (uint32_t *)regs.cpu;
+         for (uint32_t k = 0; k < shader->info.push.count; k++) {
+            uint32_t off = shader->info.push.words[k].offset;
+            dst_w[k] = (off + 4 <= valid_bytes) ? src_w[off >> 2] : 0;
+         }
+         *push_regs_ptr = regs.gpu;
+      } else {
+         *push_regs_ptr = 0;
+      }
+   }
+#endif
    return VK_SUCCESS;
 }
 

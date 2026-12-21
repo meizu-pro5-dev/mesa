@@ -260,55 +260,130 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
 
-      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
-         /* FIXME: should be done at the batch level */
-         unsigned nr_bos = panvk_pool_num_bos(&cmdbuf->desc_pool) +
-                           panvk_pool_num_bos(&cmdbuf->varying_pool) +
-                           panvk_pool_num_bos(&cmdbuf->tls_pool) +
-                           batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
-                           (batch->blit.dst ? 1 : 0) +
-                           (batch->vtc_jc.first_tiler ? 1 : 0) + 1 + resident->count;
-         unsigned bo_idx = 0;
-         uint32_t bos[nr_bos];
-
-         panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &bos[bo_idx]);
-         bo_idx += panvk_pool_num_bos(&cmdbuf->desc_pool);
-
-         panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &bos[bo_idx]);
-         bo_idx += panvk_pool_num_bos(&cmdbuf->varying_pool);
-
-         panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &bos[bo_idx]);
-         bo_idx += panvk_pool_num_bos(&cmdbuf->tls_pool);
-
-         for (unsigned i = 0; i < batch->fb.bo_count; i++)
-            bos[bo_idx++] = pan_kmod_bo_handle(batch->fb.bos[i]);
-
-         if (batch->blit.src)
-            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.src);
-
-         if (batch->blit.dst)
-            bos[bo_idx++] = pan_kmod_bo_handle(batch->blit.dst);
-
-         if (batch->vtc_jc.first_tiler)
-            bos[bo_idx++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
-
-         bos[bo_idx++] = pan_kmod_bo_handle(dev->sample_positions->bo);
-         for (uint32_t i = 0; i < resident->count; i++) {
-            if (resident->bos[i] != dev->tiler_heap->bo &&
-                (!dev->indirect_varying_buffer ||
-                 resident->bos[i] != dev->indirect_varying_buffer->bo))
-               bos[bo_idx++] = pan_kmod_bo_handle(resident->bos[i]);
+      unsigned cmd_v5_cap = 0;
+#if PAN_ARCH == 5
+      cmd_v5_cap += util_dynarray_num_elements(&cmdbuf->v5_bos, struct pan_kmod_bo *);
+      util_dynarray_foreach(&cmdbuf->v5_desc_sets,
+                            const struct panvk_descriptor_set *, setp) {
+         const struct panvk_descriptor_set *set = *setp;
+         if (!set)
+            continue;
+         if (set->v5_bos) {
+            for (unsigned k = 0; k < set->desc_count; k++)
+               if (set->v5_bos[k])
+                  cmd_v5_cap++;
          }
-         assert(bo_idx <= nr_bos);
-         nr_bos = bo_idx;
+         for (unsigned k = 0; k < MAX_DYNAMIC_BUFFERS; k++)
+            if (set->dyn_bufs[k].bo)
+               cmd_v5_cap++;
+      }
+#endif
+      unsigned base_cap = panvk_pool_num_bos(&cmdbuf->desc_pool) +
+                          panvk_pool_num_bos(&cmdbuf->varying_pool) +
+                          panvk_pool_num_bos(&cmdbuf->tls_pool) +
+                          1 + resident->count + cmd_v5_cap;
+      uint32_t base_raw[base_cap];
+      unsigned base_raw_n = 0;
+      panvk_pool_get_bo_handles(&cmdbuf->desc_pool, &base_raw[base_raw_n]);
+      base_raw_n += panvk_pool_num_bos(&cmdbuf->desc_pool);
+      panvk_pool_get_bo_handles(&cmdbuf->varying_pool, &base_raw[base_raw_n]);
+      base_raw_n += panvk_pool_num_bos(&cmdbuf->varying_pool);
+      panvk_pool_get_bo_handles(&cmdbuf->tls_pool, &base_raw[base_raw_n]);
+      base_raw_n += panvk_pool_num_bos(&cmdbuf->tls_pool);
+      base_raw[base_raw_n++] = pan_kmod_bo_handle(dev->sample_positions->bo);
+      for (uint32_t i = 0; i < resident->count; i++) {
+         if (resident->bos[i] != dev->tiler_heap->bo &&
+             (!dev->indirect_varying_buffer ||
+              resident->bos[i] != dev->indirect_varying_buffer->bo))
+            base_raw[base_raw_n++] = pan_kmod_bo_handle(resident->bos[i]);
+      }
+#if PAN_ARCH == 5
+      util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bop)
+         base_raw[base_raw_n++] = pan_kmod_bo_handle(*bop);
+      util_dynarray_foreach(&cmdbuf->v5_desc_sets,
+                            const struct panvk_descriptor_set *, setp) {
+         const struct panvk_descriptor_set *set = *setp;
+         if (!set)
+            continue;
+         if (set->v5_bos) {
+            for (unsigned k = 0; k < set->desc_count; k++)
+               if (set->v5_bos[k])
+                  base_raw[base_raw_n++] = pan_kmod_bo_handle(set->v5_bos[k]);
+         }
+         for (unsigned k = 0; k < MAX_DYNAMIC_BUFFERS; k++)
+            if (set->dyn_bufs[k].bo)
+               base_raw[base_raw_n++] = pan_kmod_bo_handle(set->dyn_bufs[k].bo);
+      }
+#endif
+      assert(base_raw_n <= base_cap);
 
-         /* Merge identical BO entries. */
-         for (unsigned x = 0; x < nr_bos; x++) {
-            for (unsigned y = x + 1; y < nr_bos;) {
-               if (bos[x] == bos[y])
-                  bos[y] = bos[--nr_bos];
-               else
-                  y++;
+      /* Deduplicate cmdbuf-level BOs ONCE before iterating batches. */
+      uint64_t base_seen[64] = {0};
+      unsigned base_bos_n = 0;
+      unsigned base_high_start = 0;
+      for (unsigned x = 0; x < base_raw_n; x++) {
+         uint32_t h = base_raw[x];
+         if (likely(h < 4096)) {
+            uint64_t bit = 1ull << (h & 63);
+            if (base_seen[h >> 6] & bit)
+               continue;
+            base_seen[h >> 6] |= bit;
+            base_raw[base_bos_n++] = h;
+         } else {
+            bool dup = false;
+            for (unsigned y = base_high_start; y < base_bos_n; y++) {
+               if (base_raw[y] == h) {
+                  dup = true;
+                  break;
+               }
+            }
+            if (!dup) {
+               if (!base_high_start)
+                  base_high_start = base_bos_n;
+               base_raw[base_bos_n++] = h;
+            }
+         }
+      }
+
+      list_for_each_entry(struct panvk_batch, batch, &cmdbuf->batches, node) {
+         unsigned extra_cap = batch->fb.bo_count + (batch->blit.src ? 1 : 0) +
+                              (batch->blit.dst ? 1 : 0) +
+                              (batch->vtc_jc.first_tiler ? 1 : 0);
+         uint32_t bos[base_bos_n + extra_cap];
+         memcpy(bos, base_raw, base_bos_n * sizeof(uint32_t));
+         uint64_t seen[64];
+         memcpy(seen, base_seen, sizeof(seen));
+         unsigned nr_bos = base_bos_n;
+
+         uint32_t extra[extra_cap + 1];
+         unsigned n_extra = 0;
+         for (unsigned i = 0; i < batch->fb.bo_count; i++)
+            extra[n_extra++] = pan_kmod_bo_handle(batch->fb.bos[i]);
+         if (batch->blit.src)
+            extra[n_extra++] = pan_kmod_bo_handle(batch->blit.src);
+         if (batch->blit.dst)
+            extra[n_extra++] = pan_kmod_bo_handle(batch->blit.dst);
+         if (batch->vtc_jc.first_tiler)
+            extra[n_extra++] = pan_kmod_bo_handle(dev->tiler_heap->bo);
+
+         for (unsigned x = 0; x < n_extra; x++) {
+            uint32_t h = extra[x];
+            if (likely(h < 4096)) {
+               uint64_t bit = 1ull << (h & 63);
+               if (seen[h >> 6] & bit)
+                  continue;
+               seen[h >> 6] |= bit;
+               bos[nr_bos++] = h;
+            } else {
+               bool dup = false;
+               for (unsigned y = 0; y < nr_bos; y++) {
+                  if (bos[y] == h) {
+                     dup = true;
+                     break;
+                  }
+               }
+               if (!dup)
+                  bos[nr_bos++] = h;
             }
          }
 

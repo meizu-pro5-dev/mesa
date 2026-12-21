@@ -86,6 +86,19 @@ struct panvk_cmd_buffer {
    struct list_head batches;
    struct list_head push_sets;
    struct panvk_batch *cur_batch;
+#if PAN_ARCH == 5
+   struct util_dynarray v5_bos;
+   struct util_dynarray v5_desc_sets;
+   struct {
+      uint64_t ib_addr;
+      uint32_t count;
+      uint8_t index_size;
+      uint32_t min_idx;
+      uint32_t max_idx;
+   } v5_ib_cache[16];
+   uint8_t v5_ib_cache_count;
+   uint8_t v5_ib_cache_next;
+#endif
 
    struct {
       struct panvk_cmd_graphics_state gfx;

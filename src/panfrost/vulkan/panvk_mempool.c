@@ -90,6 +90,9 @@ panvk_pool_alloc_backing(struct panvk_pool *pool, size_t sz)
       return NULL;
 
    if (pool->props.owns_bos) {
+      /* Owned cmdbuf pool BOs are submitted per-cmdbuf via
+       * panvk_pool_get_bo_handles(), so keep them out of global resident_bos. */
+      panvk_priv_bo_remove_residency(bo);
       if (pan_kmod_bo_size(bo->bo) == pool->base.slab_size)
          list_addtail(&bo->node, &pool->bos);
       else

@@ -364,6 +364,9 @@ emit_preload_rect(struct panvk_cmd_buffer *cmdbuf, const struct pan_fb_layout *f
    util_dynarray_append(&batch->jobs, job.cpu);
    pan_jc_add_job(&batch->vtc_jc, MALI_JOB_TYPE_TILER, false, false,
                   0, 0, &job, true);
+   uint64_t sum = (uint64_t)batch->tiler.ctx.midgard.vertex_count + 4;
+   batch->tiler.ctx.midgard.vertex_count =
+      sum > UINT32_MAX ? UINT32_MAX : (uint32_t)sum;
    return VK_SUCCESS;
 }
 

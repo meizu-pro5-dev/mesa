@@ -26,6 +26,8 @@ struct panvk_priv_bo;
 struct panvk_sysvals;
 struct panvk_descriptor_pool;
 struct panvk_descriptor_set_layout;
+struct panvk_cmd_buffer;
+struct pan_kmod_bo;
 
 struct panvk_opaque_desc {
    uint32_t data[PANVK_DESCRIPTOR_SIZE / sizeof(uint32_t)];
@@ -64,10 +66,17 @@ struct panvk_descriptor_set {
    struct {
       uint64_t dev_addr;
       uint64_t size;
+#if PAN_ARCH == 5
+      struct pan_kmod_bo *bo;
+#endif
    } dyn_bufs[MAX_DYNAMIC_BUFFERS];
 
    /* Includes adjustment for variable-sized descriptors */
    unsigned desc_count;
+#if PAN_ARCH == 5
+   struct pan_kmod_bo **v5_bos;
+   struct panvk_cmd_buffer *v5_push_cmd;
+#endif
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_descriptor_set, base, VkDescriptorSet,

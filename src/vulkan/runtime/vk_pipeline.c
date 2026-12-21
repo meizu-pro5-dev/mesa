@@ -870,7 +870,9 @@ vk_pipeline_precomp_shader_get_nir(const struct vk_pipeline_precomp_shader *shad
 }
 
 static const struct vk_pipeline_cache_object_ops pipeline_precomp_shader_cache_ops = {
+#if !defined(__ANDROID__)
    .serialize = vk_pipeline_precomp_shader_serialize,
+#endif
    .deserialize = vk_pipeline_precomp_shader_deserialize_cb,
    .destroy = vk_pipeline_precomp_shader_destroy,
 };

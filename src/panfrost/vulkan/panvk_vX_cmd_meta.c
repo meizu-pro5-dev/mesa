@@ -4,7 +4,9 @@
  * SPDX-License-Identifier: MIT
  */
 
+#include "panvk_buffer.h"
 #include "panvk_cmd_meta.h"
+#include "panvk_device_memory.h"
 #include "panvk_entrypoints.h"
 #include "panvk_meta.h"
 #include "panvk_tracepoints.h"
@@ -203,6 +205,136 @@ meta_gfx_end(struct panvk_cmd_buffer *cmdbuf,
    cmdbuf->state.gfx.vk_meta = false;
 }
 
+#if PAN_ARCH == 5
+static inline void
+v5_add_img_bos(struct panvk_cmd_buffer *cmdbuf, VkImage _img)
+{
+   VK_FROM_HANDLE(panvk_image, img, _img);
+   if (!img)
+      return;
+   for (unsigned p = 0; p < img->plane_count; p++)
+      if (img->planes[p].mem)
+         panvk_v5_cmd_add_bo(cmdbuf, img->planes[p].mem->bo);
+}
+
+void
+panvk_v5_ensure_afbc_init(struct panvk_cmd_buffer *cmdbuf,
+                          struct panvk_image *img)
+{
+   if (!img || img->v5_afbc_initialized ||
+       !drm_is_afbc(img->vk.drm_format_mod))
+      return;
+
+   /* Mark initialized BEFORE clearing to prevent recursion inside
+    * vk_meta_clear_color_image -> CmdBeginRendering. */
+   img->v5_afbc_initialized = true;
+
+   const VkClearColorValue zero = { .uint32 = { 0, 0, 0, 0 } };
+   const VkImageSubresourceRange range = {
+      .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+      .baseMipLevel = 0,
+      .levelCount = img->vk.mip_levels,
+      .baseArrayLayer = 0,
+      .layerCount = img->vk.array_layers,
+   };
+   panvk_per_arch(CmdClearColorImage)(panvk_cmd_buffer_to_handle(cmdbuf),
+                                      panvk_image_to_handle(img),
+                                      VK_IMAGE_LAYOUT_GENERAL, &zero, 1,
+                                      &range);
+}
+static inline void
+v5_add_buf_bo(struct panvk_cmd_buffer *cmdbuf, VkBuffer _buf)
+{
+   VK_FROM_HANDLE(panvk_buffer, buf, _buf);
+   if (buf)
+      panvk_v5_cmd_add_bo(cmdbuf, buf->bo);
+}
+static inline void
+v5_mark_buf_written(struct panvk_cmd_buffer *cmdbuf, VkBuffer _buf)
+{
+   VK_FROM_HANDLE(panvk_buffer, buf, _buf);
+   if (buf) {
+      buf->v5_gpu_written = true;
+      free(buf->v5_ib_shadow);
+      buf->v5_ib_shadow = NULL;
+      buf->v5_ib_shadow_size = 0;
+      panvk_v5_cmd_add_bo(cmdbuf, buf->bo);
+   }
+}
+
+static inline void
+v5_shadow_copy_ib(struct panvk_cmd_buffer *cmdbuf,
+                  const VkCopyBufferInfo2 *info)
+{
+   VK_FROM_HANDLE(panvk_buffer, src, info->srcBuffer);
+   VK_FROM_HANDLE(panvk_buffer, dst, info->dstBuffer);
+   if (src)
+      panvk_v5_cmd_add_bo(cmdbuf, src->bo);
+   if (!dst)
+      return;
+   panvk_v5_cmd_add_bo(cmdbuf, dst->bo);
+
+   /* Shadow-copy CPU-staged uploads into static index buffers (<= 512 KB) so
+    * Skia's DEVICE_LOCAL quad/text/rrect IBs hit native Midgard hardware
+    * indexed draws with zero compute shaders or VB copies. */
+   if ((dst->vk.usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) &&
+       !dst->v5_gpu_written && dst->vk.size > 0 && dst->vk.size <= 512 * 1024 &&
+       src && !src->v5_gpu_written && src->mem && src->mem->addr.host) {
+      if (!dst->v5_ib_shadow) {
+         dst->v5_ib_shadow = calloc(1, dst->vk.size);
+         if (dst->v5_ib_shadow)
+            dst->v5_ib_shadow_size = dst->vk.size;
+      }
+      if (dst->v5_ib_shadow) {
+         uint64_t src_bo_sz = pan_kmod_bo_size(src->mem->bo);
+         bool ok = true;
+         for (uint32_t i = 0; i < info->regionCount; i++) {
+            const VkBufferCopy2 *r = &info->pRegions[i];
+            uint64_t s_off = src->mem_offset + r->srcOffset;
+            if (s_off + r->size > src_bo_sz ||
+                r->dstOffset + r->size > dst->v5_ib_shadow_size) {
+               ok = false;
+               break;
+            }
+            memcpy((uint8_t *)dst->v5_ib_shadow + r->dstOffset,
+                   (const uint8_t *)src->mem->addr.host + s_off, r->size);
+         }
+         if (ok) {
+            cmdbuf->v5_ib_cache_count = 0;
+            return;
+         }
+      }
+   }
+   v5_mark_buf_written(cmdbuf, info->dstBuffer);
+}
+
+static inline void
+v5_shadow_update_ib(struct panvk_cmd_buffer *cmdbuf, VkBuffer _dst,
+                    VkDeviceSize dstOffset, VkDeviceSize dataSize,
+                    const void *pData)
+{
+   VK_FROM_HANDLE(panvk_buffer, dst, _dst);
+   if (!dst)
+      return;
+   panvk_v5_cmd_add_bo(cmdbuf, dst->bo);
+   if ((dst->vk.usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) &&
+       !dst->v5_gpu_written && dst->vk.size > 0 && dst->vk.size <= 512 * 1024 &&
+       dstOffset + dataSize <= dst->vk.size) {
+      if (!dst->v5_ib_shadow) {
+         dst->v5_ib_shadow = calloc(1, dst->vk.size);
+         if (dst->v5_ib_shadow)
+            dst->v5_ib_shadow_size = dst->vk.size;
+      }
+      if (dst->v5_ib_shadow) {
+         memcpy((uint8_t *)dst->v5_ib_shadow + dstOffset, pData, dataSize);
+         cmdbuf->v5_ib_cache_count = 0;
+         return;
+      }
+   }
+   v5_mark_buf_written(cmdbuf, _dst);
+}
+#endif
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
                               const VkBlitImageInfo2 *pBlitImageInfo)
@@ -210,6 +342,12 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
+#if PAN_ARCH == 5
+   v5_add_img_bos(cmdbuf, pBlitImageInfo->srcImage);
+   v5_add_img_bos(cmdbuf, pBlitImageInfo->dstImage);
+   panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->srcImage));
+   panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->dstImage));
+#endif
 
    meta_gfx_start(cmdbuf, &save);
    vk_meta_blit_image2(&cmdbuf->vk, &dev->meta, pBlitImageInfo);
@@ -224,6 +362,11 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
+#if PAN_ARCH == 5
+   v5_add_img_bos(cmdbuf, pResolveImageInfo->srcImage);
+   v5_add_img_bos(cmdbuf, pResolveImageInfo->dstImage);
+   panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pResolveImageInfo->dstImage));
+#endif
    meta_gfx_start(cmdbuf, &save);
    vk_meta_resolve_image2(&cmdbuf->vk, &dev->meta, pResolveImageInfo);
    meta_gfx_end(cmdbuf, &save);
@@ -276,6 +419,9 @@ panvk_per_arch(CmdClearDepthStencilImage)(
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
+#if PAN_ARCH == 5
+   v5_add_img_bos(cmdbuf, image);
+#endif
    meta_gfx_start(cmdbuf, &save);
    vk_meta_clear_depth_stencil_image(&cmdbuf->vk, &dev->meta, &img->vk,
                                      imageLayout, pDepthStencil, rangeCount,
@@ -295,6 +441,11 @@ panvk_per_arch(CmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_graphics_save_ctx save = {0};
 
+#if PAN_ARCH == 5
+   v5_add_img_bos(cmdbuf, image);
+   if (drm_is_afbc(img->vk.drm_format_mod))
+      img->v5_afbc_initialized = true;
+#endif
    meta_gfx_start(cmdbuf, &save);
    vk_meta_clear_color_image(&cmdbuf->vk, &dev->meta, &img->vk, imageLayout,
                              img->vk.format, pColor, rangeCount, pRanges);
@@ -309,6 +460,9 @@ panvk_per_arch(CmdCopyBuffer2)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
+#if PAN_ARCH == 5
+   v5_shadow_copy_ib(cmdbuf, pCopyBufferInfo);
+#endif
    meta_compute_start(cmdbuf, &save);
    vk_meta_copy_buffer(&cmdbuf->vk, &dev->meta, pCopyBufferInfo);
    meta_compute_end(cmdbuf, &save);
@@ -396,6 +550,11 @@ panvk_per_arch(CmdCopyBufferToImage2)(
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, img, pCopyBufferToImageInfo->dstImage);
+#if PAN_ARCH == 5
+   v5_add_buf_bo(cmdbuf, pCopyBufferToImageInfo->srcBuffer);
+   v5_add_img_bos(cmdbuf, pCopyBufferToImageInfo->dstImage);
+   panvk_v5_ensure_afbc_init(cmdbuf, img);
+#endif
 
    /* Early out if this operation was lowered. */
    if (lower_copy_buffer_to_image(commandBuffer, pCopyBufferToImageInfo))
@@ -436,6 +595,11 @@ panvk_per_arch(CmdCopyImageToBuffer2)(
       panvk_meta_copy_get_image_properties(img, false, false);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
+#if PAN_ARCH == 5
+   v5_add_img_bos(cmdbuf, pCopyImageToBufferInfo->srcImage);
+   v5_mark_buf_written(cmdbuf, pCopyImageToBufferInfo->dstBuffer);
+   panvk_v5_ensure_afbc_init(cmdbuf, img);
+#endif
    meta_compute_start(cmdbuf, &save);
    vk_meta_copy_image_to_buffer(&cmdbuf->vk, &dev->meta, pCopyImageToBufferInfo,
                                 &img_props);
@@ -451,6 +615,9 @@ panvk_per_arch(CmdFillBuffer)(VkCommandBuffer commandBuffer, VkBuffer dstBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
+#if PAN_ARCH == 5
+   v5_mark_buf_written(cmdbuf, dstBuffer);
+#endif
    meta_compute_start(cmdbuf, &save);
    vk_meta_fill_buffer(&cmdbuf->vk, &dev->meta, dstBuffer, dstOffset, fillSize,
                        data);
@@ -466,6 +633,9 @@ panvk_per_arch(CmdUpdateBuffer)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    struct panvk_cmd_meta_compute_save_ctx save = {0};
 
+#if PAN_ARCH == 5
+   v5_shadow_update_ib(cmdbuf, dstBuffer, dstOffset, dataSize, pData);
+#endif
    meta_compute_start(cmdbuf, &save);
    vk_meta_update_buffer(&cmdbuf->vk, &dev->meta, dstBuffer, dstOffset,
                          dataSize, pData);
@@ -553,6 +723,12 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
    struct panvk_device *dev = to_panvk_device(cmdbuf->vk.base.device);
    VK_FROM_HANDLE(panvk_image, src_img, pCopyImageInfo->srcImage);
    VK_FROM_HANDLE(panvk_image, dst_img, pCopyImageInfo->dstImage);
+#if PAN_ARCH == 5
+   v5_add_img_bos(cmdbuf, pCopyImageInfo->srcImage);
+   v5_add_img_bos(cmdbuf, pCopyImageInfo->dstImage);
+   panvk_v5_ensure_afbc_init(cmdbuf, src_img);
+   panvk_v5_ensure_afbc_init(cmdbuf, dst_img);
+#endif
 
    /* Early out if this operation was lowered. */
    if (lower_copy_image(commandBuffer, pCopyImageInfo))
@@ -647,6 +823,19 @@ void
 panvk_per_arch(cmd_transition_image_layout)(
    VkCommandBuffer cmdbuf, const VkImageMemoryBarrier2 *barrier)
 {
+#if PAN_ARCH == 5
+   VK_FROM_HANDLE(panvk_cmd_buffer, cmd, cmdbuf);
+   VK_FROM_HANDLE(panvk_image, img, barrier->image);
+   if (img && drm_is_afbc(img->vk.drm_format_mod) &&
+       !img->v5_afbc_initialized &&
+       barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&
+       barrier->newLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL &&
+       barrier->newLayout != VK_IMAGE_LAYOUT_UNDEFINED &&
+       !cmd->cur_batch) {
+      panvk_v5_ensure_afbc_init(cmd, img);
+      return;
+   }
+#endif
    struct panvk_image_layout_transition_handler handler =
       panvk_get_image_layout_transition_handler(barrier);
 

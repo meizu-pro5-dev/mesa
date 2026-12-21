@@ -278,6 +278,9 @@ panvk_per_arch(CmdDispatchIndirect)(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
    VK_FROM_HANDLE(panvk_buffer, buffer, _buffer);
+#if PAN_ARCH == 5
+   panvk_v5_cmd_add_bo(cmdbuf, buffer->bo);
+#endif
    uint64_t buffer_gpu = panvk_buffer_gpu_ptr(buffer, offset);
    struct panvk_dispatch_info info = {
       .indirect.buffer_dev_addr = buffer_gpu,

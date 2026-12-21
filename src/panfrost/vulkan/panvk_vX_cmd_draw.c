@@ -197,6 +197,15 @@ render_state_set_color_attachment(struct panvk_cmd_buffer *cmdbuf,
       assert(resolve.dst_iview != NULL);
       assert(resolve.dst_iview->pview.nr_samples == 1);
 
+#if PAN_ARCH == 5
+      {
+         struct panvk_image *rimg = container_of(
+            resolve.dst_iview->vk.image, struct panvk_image, vk);
+         for (unsigned p = 0; p < rimg->plane_count; p++)
+            if (rimg->planes[p].mem)
+               panvk_v5_cmd_add_bo(cmdbuf, rimg->planes[p].mem->bo);
+      }
+#endif
       const struct pan_image *resolve_pimage =
          pan_image_view_get_color_plane(&resolve.dst_iview->pview).image;
 
@@ -449,6 +458,15 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
       };
       assert(z_resolve.dst_iview != NULL);
       assert(z_resolve.dst_iview->pview.nr_samples == 1);
+#if PAN_ARCH == 5
+      {
+         struct panvk_image *rimg = container_of(
+            z_resolve.dst_iview->vk.image, struct panvk_image, vk);
+         for (unsigned p = 0; p < rimg->plane_count; p++)
+            if (rimg->planes[p].mem)
+               panvk_v5_cmd_add_bo(cmdbuf, rimg->planes[p].mem->bo);
+      }
+#endif
    }
 
    struct panvk_resolve_attachment s_resolve = { };
@@ -462,6 +480,15 @@ render_state_set_zs_attachments(struct panvk_cmd_buffer *cmdbuf,
       };
       assert(s_resolve.dst_iview != NULL);
       assert(s_resolve.dst_iview->pview.nr_samples == 1);
+#if PAN_ARCH == 5
+      {
+         struct panvk_image *rimg = container_of(
+            s_resolve.dst_iview->vk.image, struct panvk_image, vk);
+         for (unsigned p = 0; p < rimg->plane_count; p++)
+            if (rimg->planes[p].mem)
+               panvk_v5_cmd_add_bo(cmdbuf, rimg->planes[p].mem->bo);
+      }
+#endif
    }
 
    if (interleaved_zs) {
@@ -1000,6 +1027,9 @@ panvk_per_arch(CmdBindVertexBuffers2)(VkCommandBuffer commandBuffer,
             panvk_buffer_gpu_ptr(buffer, pOffsets[i]);
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].size = panvk_buffer_range(
             buffer, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+#if PAN_ARCH == 5
+         panvk_v5_cmd_add_bo(cmdbuf, buffer->bo);
+#endif
       } else {
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].address = 0;
          cmdbuf->state.gfx.vb.bufs[firstBinding + i].size = 0;
@@ -1023,7 +1053,16 @@ panvk_per_arch(CmdBindIndexBuffer2)(VkCommandBuffer commandBuffer,
       cmdbuf->state.gfx.ib.size = panvk_buffer_range(buf, offset, size);
       assert(cmdbuf->state.gfx.ib.size <= UINT32_MAX);
       cmdbuf->state.gfx.ib.dev_addr = panvk_buffer_gpu_ptr(buf, offset);
+#if PAN_ARCH == 5
+      cmdbuf->state.gfx.ib.buf = buf;
+      cmdbuf->state.gfx.ib.buf_offset = offset;
+      panvk_v5_cmd_add_bo(cmdbuf, buf->bo);
+#endif
    } else {
+#if PAN_ARCH == 5
+      cmdbuf->state.gfx.ib.buf = NULL;
+      cmdbuf->state.gfx.ib.buf_offset = 0;
+#endif
       cmdbuf->state.gfx.ib.size = 0;
       /* In case of NullDescriptors, we need to set a non-NULL address and rely
        * on out-of-bounds behavior against the zero size of the buffer. Note

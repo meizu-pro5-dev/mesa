@@ -88,6 +88,12 @@ panvk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
          *bind_status->pResult = VK_SUCCESS;
 
       buffer->vk.device_address = mem->addr.dev + pBindInfos[i].memoryOffset;
+      buffer->bo = mem->bo;
+      buffer->mem = mem;
+      buffer->mem_offset = pBindInfos[i].memoryOffset;
+      buffer->v5_ib_shadow = NULL;
+      buffer->v5_ib_shadow_size = 0;
+      buffer->v5_gpu_written = false;
    }
    return VK_SUCCESS;
 }
@@ -179,5 +185,7 @@ panvk_DestroyBuffer(VkDevice _device, VkBuffer _buffer,
                     va_range);
    }
 
+   free(buffer->v5_ib_shadow);
+   buffer->v5_ib_shadow = NULL;
    vk_buffer_destroy(&device->vk, pAllocator, &buffer->vk);
 }
