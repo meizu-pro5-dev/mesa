@@ -201,9 +201,47 @@ select_plane_pfmt(struct panvk_image *image, uint64_t mod, unsigned plane)
 }
 
 static bool
+panvk_v5_mutable_afbc_compatible(VkFormat img_fmt,
+                                 const VkImageCreateInfo *create_info)
+{
+   if (!create_info)
+      return false;
+
+   const VkImageFormatListCreateInfo *fmt_list =
+      vk_find_struct_const(create_info->pNext, IMAGE_FORMAT_LIST_CREATE_INFO);
+   if (!fmt_list || fmt_list->viewFormatCount == 0)
+      return false;
+
+   enum pipe_format base_linear =
+      util_format_linear(vk_format_to_pipe_format(img_fmt));
+   if (base_linear == PIPE_FORMAT_NONE)
+      return false;
+
+   for (uint32_t i = 0; i < fmt_list->viewFormatCount; i++) {
+      enum pipe_format view_linear =
+         util_format_linear(vk_format_to_pipe_format(fmt_list->pViewFormats[i]));
+      if (view_linear != base_linear)
+         return false;
+   }
+
+   return true;
+}
+
+static bool
+panvk_v5_crc_enabled(void)
+{
+   static int cached = -1;
+   if (cached < 0) {
+      const char *env = getenv("PANVK_V5_NOCRC");
+      cached = (env && env[0] == '1') ? 0 : 1;
+   }
+   return cached != 0;
+}
+
+static bool
 panvk_image_can_use_mod(struct panvk_image *image,
                         const struct pan_image_usage *iusage, uint64_t mod,
-                        bool optimal_only)
+                        bool optimal_only, bool mutable_afbc_ok)
 {
    struct panvk_physical_device *phys_dev =
       to_panvk_physical_device(image->vk.base.device->physical);
@@ -244,9 +282,11 @@ panvk_image_can_use_mod(struct panvk_image *image,
           (VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_HOST_TRANSFER_BIT))
          return false;
 
-      /* Can't do AFBC on v7- if mutable format is requested. */
+      /* Can't do AFBC on v7- if mutable format is requested, except on v5
+       * when VkImageFormatListCreateInfo strictly restricts views to UNORM/sRGB
+       * pairs of the same canonical format. */
       if ((image->vk.create_flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT) &&
-          arch <= 7)
+          arch <= 7 && !(arch == 5 && mutable_afbc_ok))
          return false;
 
       /* Disable AFBC on YUV-planar for now. */
@@ -342,7 +382,7 @@ panvk_image_get_explicit_mod(
    assert(image->vk.samples == 1);
    assert(image->vk.array_layers == 1);
    assert(image->vk.image_type != VK_IMAGE_TYPE_3D);
-   assert(panvk_image_can_use_mod(image, iusage, mod, false));
+   assert(panvk_image_can_use_mod(image, iusage, mod, false, false));
 
    return mod;
 }
@@ -350,14 +390,15 @@ panvk_image_get_explicit_mod(
 static uint64_t
 panvk_image_get_mod_from_list(struct panvk_image *image,
                               const struct pan_image_usage *iusage,
-                              const uint64_t *mods, uint32_t mod_count)
+                              const uint64_t *mods, uint32_t mod_count,
+                              bool mutable_afbc_ok)
 {
    PAN_SUPPORTED_MODIFIERS(supported_mods);
 
    for (unsigned pass = 0; pass < 2; pass++) {
       for (unsigned i = 0; i < ARRAY_SIZE(supported_mods); ++i) {
          if (!panvk_image_can_use_mod(image, iusage, supported_mods[i],
-                                      pass == 0))
+                                      pass == 0, mutable_afbc_ok))
             continue;
 
          if (!mod_count ||
@@ -376,6 +417,12 @@ static uint64_t
 panvk_image_get_mod(struct panvk_image *image,
                     const VkImageCreateInfo *pCreateInfo)
 {
+   struct panvk_physical_device *phys_dev =
+      to_panvk_physical_device(image->vk.base.device->physical);
+   unsigned arch = pan_arch(phys_dev->kmod.dev->props.gpu_id);
+   bool mutable_afbc_ok =
+      (arch == 5) &&
+      panvk_v5_mutable_afbc_compatible(image->vk.format, pCreateInfo);
    struct pan_image_usage iusage = get_iusage(image, pCreateInfo);
 
    if (pCreateInfo->tiling == VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT) {
@@ -393,7 +440,7 @@ panvk_image_get_mod(struct panvk_image *image,
       if (mod_list)
          return panvk_image_get_mod_from_list(image, &iusage,
                    mod_list->pDrmFormatModifiers,
-                   mod_list->drmFormatModifierCount);
+                   mod_list->drmFormatModifierCount, mutable_afbc_ok);
 
       assert(!"Missing modifier info");
    }
@@ -403,7 +450,8 @@ panvk_image_get_mod(struct panvk_image *image,
       return DRM_FORMAT_MOD_LINEAR;
 
    /* Without external dependencies, pick the best modifier that supports the image. */
-   return panvk_image_get_mod_from_list(image, &iusage, NULL, 0);
+   return panvk_image_get_mod_from_list(image, &iusage, NULL, 0,
+                                        mutable_afbc_ok);
 }
 
 static bool
@@ -750,6 +798,50 @@ panvk_CreateImage(VkDevice device, const VkImageCreateInfo *pCreateInfo,
       }
    }
 
+   if (pan_arch(phys_dev->kmod.dev->props.gpu_id) == 5 &&
+       panvk_v5_crc_enabled() &&
+       image->vk.image_type == VK_IMAGE_TYPE_2D &&
+       image->vk.samples == VK_SAMPLE_COUNT_1_BIT &&
+       image->vk.mip_levels == 1 && image->vk.array_layers == 1 &&
+       image->plane_count == 1 &&
+       (image->vk.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+       !(image->vk.usage & (VK_IMAGE_USAGE_STORAGE_BIT |
+                            VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT)) &&
+       vk_format_is_color(image->vk.format) &&
+       vk_format_get_blocksize(image->vk.format) <= 4 &&
+       image->vk.extent.width >= 64 && image->vk.extent.height >= 64) {
+      bool is_internal = image->vk.external_handle_types == 0 &&
+                         image->vk.tiling == VK_IMAGE_TILING_OPTIMAL;
+      bool is_wsi =
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+         vk_find_struct_const(pCreateInfo->pNext, NATIVE_BUFFER_ANDROID) != NULL ||
+#endif
+         vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA) != NULL;
+      if (is_internal || is_wsi) {
+         uint32_t tile_x = 2 * DIV_ROUND_UP(image->vk.extent.width, 32);
+         uint32_t tile_y = 2 * DIV_ROUND_UP(image->vk.extent.height, 32);
+         uint32_t stride = tile_x * 8;
+         uint32_t crc_size = stride * tile_y;
+         struct panvk_v5_crc_state *st = calloc(1, sizeof(*st));
+         if (st) {
+            struct panvk_priv_mem mem = panvk_pool_alloc_mem(
+               &dev->mempools.rw,
+               (struct panvk_pool_alloc_info){ .size = crc_size,
+                                               .alignment = 64 });
+            if (panvk_priv_mem_bo(mem)) {
+               st->refcnt = 1;
+               st->valid = false;
+               st->disabled = false;
+               image->v5_crc_mem = mem;
+               image->v5_crc_stride_B = stride;
+               image->v5_crc_state = st;
+            } else {
+               free(st);
+            }
+         }
+      }
+   }
+
    if (pCreateInfo->flags &
        VK_IMAGE_CREATE_MULTISAMPLED_RENDER_TO_SINGLE_SAMPLED_BIT_EXT)
       create_ms_images(dev, image, pCreateInfo, pAllocator);
@@ -801,6 +893,16 @@ panvk_DestroyImage(VkDevice _device, VkImage _image,
       panvk_as_free(device, &device->as.heap, image->sparse.device_address,
                     va_range);
    }
+
+   if (image->v5_crc_state) {
+      image->v5_crc_state->valid = false;
+      image->v5_crc_state->disabled = true;
+      if (p_atomic_dec_zero(&image->v5_crc_state->refcnt))
+         free(image->v5_crc_state);
+      image->v5_crc_state = NULL;
+   }
+   if (panvk_priv_mem_bo(image->v5_crc_mem))
+      panvk_pool_free_mem(&image->v5_crc_mem);
 
    vk_image_destroy(&device->vk, pAllocator, &image->vk);
 }
@@ -1292,6 +1394,8 @@ panvk_image_bind(struct panvk_device *dev,
    }
 
    image->v5_afbc_initialized = false;
+   if (image->v5_crc_state)
+      image->v5_crc_state->valid = false;
    if (drm_is_afbc(image->vk.drm_format_mod) && image->plane_count == 1 &&
        mem->addr.host) {
       uint64_t hdr_sz =

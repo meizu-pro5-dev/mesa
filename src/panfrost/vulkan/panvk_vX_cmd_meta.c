@@ -401,6 +401,11 @@ panvk_per_arch(CmdBlitImage2)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH == 5
    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->srcImage));
    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pBlitImageInfo->dstImage));
+   {
+      struct panvk_image *dimg = panvk_image_from_handle(pBlitImageInfo->dstImage);
+      if (dimg->v5_crc_state)
+         dimg->v5_crc_state->valid = false;
+   }
    v5_add_img_bos(cmdbuf, pBlitImageInfo->srcImage);
    v5_add_img_bos(cmdbuf, pBlitImageInfo->dstImage);
 #endif
@@ -420,6 +425,11 @@ panvk_per_arch(CmdResolveImage2)(VkCommandBuffer commandBuffer,
 
 #if PAN_ARCH == 5
    panvk_v5_ensure_afbc_init(cmdbuf, panvk_image_from_handle(pResolveImageInfo->dstImage));
+   {
+      struct panvk_image *dimg = panvk_image_from_handle(pResolveImageInfo->dstImage);
+      if (dimg->v5_crc_state)
+         dimg->v5_crc_state->valid = false;
+   }
    v5_add_img_bos(cmdbuf, pResolveImageInfo->srcImage);
    v5_add_img_bos(cmdbuf, pResolveImageInfo->dstImage);
 #endif
@@ -501,6 +511,8 @@ panvk_per_arch(CmdClearColorImage)(VkCommandBuffer commandBuffer, VkImage image,
    v5_add_img_bos(cmdbuf, image);
    if (drm_is_afbc(img->vk.drm_format_mod))
       img->v5_afbc_initialized = true;
+   if (img->v5_crc_state)
+      img->v5_crc_state->valid = false;
 #endif
    meta_gfx_start(cmdbuf, &save);
    vk_meta_clear_color_image(&cmdbuf->vk, &dev->meta, &img->vk, imageLayout,
@@ -612,6 +624,8 @@ panvk_per_arch(CmdCopyBufferToImage2)(
 
 #if PAN_ARCH == 5
    panvk_v5_ensure_afbc_init(cmdbuf, img);
+   if (img->v5_crc_state)
+      img->v5_crc_state->valid = false;
    v5_add_buf_bo(cmdbuf, pCopyBufferToImageInfo->srcBuffer);
    v5_add_img_bos(cmdbuf, pCopyBufferToImageInfo->dstImage);
 #endif
@@ -786,6 +800,8 @@ panvk_per_arch(CmdCopyImage2)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH == 5
    panvk_v5_ensure_afbc_init(cmdbuf, src_img);
    panvk_v5_ensure_afbc_init(cmdbuf, dst_img);
+   if (dst_img->v5_crc_state)
+      dst_img->v5_crc_state->valid = false;
    v5_add_img_bos(cmdbuf, pCopyImageInfo->srcImage);
    v5_add_img_bos(cmdbuf, pCopyImageInfo->dstImage);
 #endif
@@ -882,6 +898,13 @@ panvk_per_arch(cmd_transition_image_layout)(
 #if PAN_ARCH == 5
    VK_FROM_HANDLE(panvk_cmd_buffer, cmd, cmdbuf);
    VK_FROM_HANDLE(panvk_image, img, barrier->image);
+   if (img && img->v5_crc_state &&
+       barrier->srcQueueFamilyIndex != barrier->dstQueueFamilyIndex &&
+       barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
+       barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_EXTERNAL &&
+       barrier->srcQueueFamilyIndex != VK_QUEUE_FAMILY_FOREIGN_EXT) {
+      img->v5_crc_state->valid = false;
+   }
    if (img && drm_is_afbc(img->vk.drm_format_mod) &&
        !img->v5_afbc_initialized &&
        barrier->oldLayout == VK_IMAGE_LAYOUT_UNDEFINED &&

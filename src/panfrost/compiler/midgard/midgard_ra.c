@@ -3227,12 +3227,15 @@ mir_ra(compiler_context *ctx)
             max_remats = 3;
          } else if (cur_wr >= 9 && cur_wr <= 12) {
             target_wr = 8;
-            max_remats = 6;
+            max_remats = (shader_qw >= 1000) ? 10 : 6;
          }
       }
 
       if (target_wr) {
-         unsigned max_added = MIN2(10u, shader_qw / 20u + 2u);
+         unsigned max_added =
+            (target_wr == 8 && shader_qw >= 1000)
+               ? 18u
+               : MIN2(10u, shader_qw / 20u + 2u);
 
          /* Dry-run oracle: temporarily disable top peak LD_UBO candidates in dry
           * (no MIR mutation!) to verify target_wr is actually reachable! */

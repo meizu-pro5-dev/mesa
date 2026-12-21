@@ -291,6 +291,18 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
       msaa = false;
    }
 
+   const size_t rsd_size =
+      pan_size(RENDERER_STATE) + bd_count * pan_size(BLEND);
+#if PAN_ARCH == 5
+   STATIC_ASSERT(pan_size(RENDERER_STATE) + MAX_RTS * pan_size(BLEND) <=
+                 sizeof(cmdbuf->state.gfx.fs.v5_last_rsd_bytes));
+   alignas(64) uint8_t local_rsd[pan_size(RENDERER_STATE) + MAX_RTS * pan_size(BLEND)];
+   memset(local_rsd, 0, rsd_size);
+   struct mali_renderer_state_packed *rsd =
+      (struct mali_renderer_state_packed *)local_rsd;
+   struct mali_blend_packed *bds =
+      (struct mali_blend_packed *)(local_rsd + pan_size(RENDERER_STATE));
+#else
    struct pan_ptr ptr = panvk_cmd_alloc_desc_aggregate(
       cmdbuf, PAN_DESC(RENDERER_STATE), PAN_DESC_ARRAY(bd_count, BLEND));
    if (!ptr.gpu)
@@ -298,6 +310,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
 
    struct mali_renderer_state_packed *rsd = ptr.cpu;
    struct mali_blend_packed *bds = ptr.cpu + pan_size(RENDERER_STATE);
+#endif
    struct panvk_blend_info *binfo = &cmdbuf->state.gfx.cb.info;
 
    uint64_t fs_code = panvk_shader_variant_get_dev_addr(fs);
@@ -440,6 +453,21 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
       }
    }
 
+#if PAN_ARCH == 5
+   if (cmdbuf->state.gfx.fs.rsd != 0 &&
+       rsd_size == cmdbuf->state.gfx.fs.v5_last_rsd_size &&
+       memcmp(local_rsd, cmdbuf->state.gfx.fs.v5_last_rsd_bytes, rsd_size) == 0) {
+      draw->fs.rsd = cmdbuf->state.gfx.fs.rsd;
+      return VK_SUCCESS;
+   }
+   struct pan_ptr ptr = panvk_cmd_alloc_desc_aggregate(
+      cmdbuf, PAN_DESC(RENDERER_STATE), PAN_DESC_ARRAY(bd_count, BLEND));
+   if (!ptr.gpu)
+      return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+   memcpy(ptr.cpu, local_rsd, rsd_size);
+   memcpy(cmdbuf->state.gfx.fs.v5_last_rsd_bytes, local_rsd, rsd_size);
+   cmdbuf->state.gfx.fs.v5_last_rsd_size = rsd_size;
+#endif
    cmdbuf->state.gfx.fs.rsd = ptr.gpu;
    draw->fs.rsd = cmdbuf->state.gfx.fs.rsd;
    return VK_SUCCESS;
@@ -1275,31 +1303,34 @@ panvk_draw_prepare_tiler_job(struct panvk_cmd_buffer *cmdbuf,
    draw->jobs.frag_copy_desc = ptr;
 #endif
 
-   ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
-   util_dynarray_append(&batch->jobs, ptr.cpu);
-   draw->jobs.tiler = ptr;
+   struct mali_tiler_job_packed local_job = {0};
 
-   memcpy(pan_section_ptr(ptr.cpu, TILER_JOB, INVOCATION), &draw->invocation,
+   memcpy(pan_section_ptr(&local_job, TILER_JOB, INVOCATION), &draw->invocation,
           pan_size(INVOCATION));
 
    panvk_emit_tiler_primitive(cmdbuf, draw,
-                              pan_section_ptr(ptr.cpu, TILER_JOB, PRIMITIVE));
+                              pan_section_ptr(&local_job, TILER_JOB, PRIMITIVE));
 
    panvk_emit_tiler_primitive_size(
-      cmdbuf, draw, pan_section_ptr(ptr.cpu, TILER_JOB, PRIMITIVE_SIZE));
+      cmdbuf, draw, pan_section_ptr(&local_job, TILER_JOB, PRIMITIVE_SIZE));
 
    panvk_emit_tiler_dcd(cmdbuf, draw,
-                        pan_section_ptr(ptr.cpu, TILER_JOB, DRAW));
+                        pan_section_ptr(&local_job, TILER_JOB, DRAW));
 
 #if PAN_ARCH >= 6
-   pan_section_pack(ptr.cpu, TILER_JOB, TILER, cfg) {
+   pan_section_pack(&local_job, TILER_JOB, TILER, cfg) {
       cfg.address = PAN_ARCH >= 9 ? draw->tiler_ctx->valhall.desc
                                   : draw->tiler_ctx->bifrost.desc;
    }
 
-   pan_section_pack(ptr.cpu, TILER_JOB, PADDING, padding)
+   pan_section_pack(&local_job, TILER_JOB, PADDING, padding)
       ;
 #endif
+
+   ptr = panvk_cmd_alloc_desc(cmdbuf, TILER_JOB);
+   memcpy(ptr.cpu, &local_job, sizeof(local_job));
+   util_dynarray_append(&batch->jobs, ptr.cpu);
+   draw->jobs.tiler = ptr;
 
    return VK_SUCCESS;
 }

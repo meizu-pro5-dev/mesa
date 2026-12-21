@@ -12,6 +12,7 @@
 #include "vk_image.h"
 
 #include "pan_image.h"
+#include "panvk_mempool.h"
 
 #define PANVK_MAX_PLANES 3
 
@@ -47,6 +48,17 @@ struct panvk_image {
    /* Midgard v5 lacks hardware CHECK_PAYLOAD_RANGE for AFBC textures; track
     * whether superblock headers have been zero-initialized or overwritten. */
    bool v5_afbc_initialized;
+
+   /* Midgard v5 out-of-band 16x16 tile CRC buffer for Transaction Elimination. */
+   struct panvk_priv_mem v5_crc_mem;
+   uint32_t v5_crc_stride_B;
+   struct panvk_v5_crc_state *v5_crc_state;
+};
+
+struct panvk_v5_crc_state {
+   int32_t refcnt;
+   bool valid;
+   bool disabled;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(panvk_image, vk.base, VkImage,

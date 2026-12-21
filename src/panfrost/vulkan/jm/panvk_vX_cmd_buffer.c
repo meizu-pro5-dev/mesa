@@ -159,6 +159,28 @@ panvk_per_arch(cmd_close_batch)(struct panvk_cmd_buffer *cmdbuf)
          .tls = &batch->tlsinfo,
          .tiler_ctx = &batch->tiler.ctx,
       };
+#if PAN_ARCH == 5
+      if (render->fb.v5_crc_active && render->fb.v5_crc_state) {
+         fbd_info.v5_crc.present = true;
+         if (render->fb.needs_load && render->fb.needs_store &&
+             render->fb.layout.tile_size_px == 256) {
+            fbd_info.v5_crc.base = render->fb.v5_crc_base;
+            fbd_info.v5_crc.row_stride_B = render->fb.v5_crc_stride_B;
+            fbd_info.v5_crc.read_enable = render->fb.v5_crc_state->valid;
+            fbd_info.v5_crc.write_enable = true;
+            if (!render->fb.v5_crc_state->valid) {
+               p_atomic_inc(&render->fb.v5_crc_state->refcnt);
+               util_dynarray_append(&cmdbuf->v5_crc_primed,
+                                    render->fb.v5_crc_state);
+            }
+            render->fb.v5_crc_state->valid = true;
+         } else {
+            /* Mid-pass spill: keep extension slot present for descriptor
+             * size/tag agreement, but invalidate CRC until a complete pass. */
+            render->fb.v5_crc_state->valid = false;
+         }
+      }
+#endif
 
       struct pan_fb_frame_shaders fs;
       VkResult result = panvk_per_arch(cmd_get_frame_shaders)(
@@ -217,7 +239,11 @@ panvk_per_arch(cmd_alloc_fb_desc)(struct panvk_cmd_buffer *cmdbuf)
 
    struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
    const struct pan_fb_layout *fb = &render->fb.layout;
-   bool has_zs_ext = pan_fb_has_zs(fb);
+   bool has_zs_ext = pan_fb_has_zs(fb)
+#if PAN_ARCH == 5
+                     || render->fb.v5_crc_active
+#endif
+      ;
    batch->fb.layer_count = render->layer_count;
    unsigned fbd_size = pan_size(FRAMEBUFFER);
 
@@ -253,7 +279,9 @@ panvk_per_arch(cmd_alloc_tls_desc)(struct panvk_cmd_buffer *cmdbuf, bool gfx)
          return result;
       struct mali_framebuffer_pointer_packed tag;
       pan_pack(&tag, FRAMEBUFFER_POINTER, cfg) {
-         cfg.zs_crc_extension_present = pan_fb_has_zs(&cmdbuf->state.gfx.render.fb.layout);
+         cfg.zs_crc_extension_present =
+            pan_fb_has_zs(&cmdbuf->state.gfx.render.fb.layout) ||
+            cmdbuf->state.gfx.render.fb.v5_crc_active;
          cfg.render_target_count = MAX2(cmdbuf->state.gfx.render.fb.layout.rt_count, 1);
       }
       batch->tls.cpu = batch->fb.desc.cpu;
@@ -436,19 +464,38 @@ panvk_per_arch(EndCommandBuffer)(VkCommandBuffer commandBuffer)
    return vk_command_buffer_end(&cmdbuf->vk);
 }
 
+static inline bool
+panvk_jm_batch_is_empty(const struct panvk_batch *batch)
+{
+   return !batch->vtc_jc.first_job && !batch->vtc_jc.first_tiler &&
+          !batch->frag_jc.first_job && !batch->fb.desc.gpu &&
+          util_dynarray_num_elements(&batch->jobs, void *) == 0 &&
+          util_dynarray_num_elements(&batch->event_ops,
+                                     struct panvk_cmd_event_op) == 0;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 panvk_per_arch(CmdPipelineBarrier2)(VkCommandBuffer commandBuffer,
                                     const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(panvk_cmd_buffer, cmdbuf, commandBuffer);
 
-   /* Caches are flushed/invalidated at batch boundaries for now, nothing to do
-    * for memory barriers assuming we implement barriers with the creation of a
-    * new batch.
-    * FIXME: We can probably do better with a CacheFlush job that has the
-    * barrier flag set to true.
-    */
-   if (cmdbuf->cur_batch) {
+   /* Avoid closing/re-opening empty batches or splitting for pure
+    * TOP_OF_PIPE / HOST barriers with no GPU producer stage. */
+   VkPipelineStageFlags2 src_stages = 0;
+   for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
+      src_stages |= pDependencyInfo->pMemoryBarriers[i].srcStageMask;
+   for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; i++)
+      src_stages |= pDependencyInfo->pBufferMemoryBarriers[i].srcStageMask;
+   for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
+      src_stages |= pDependencyInfo->pImageMemoryBarriers[i].srcStageMask;
+   bool has_gpu_src =
+      (src_stages & ~(VK_PIPELINE_STAGE_2_NONE |
+                      VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT |
+                      VK_PIPELINE_STAGE_2_HOST_BIT)) != 0;
+
+   if (cmdbuf->cur_batch && !panvk_jm_batch_is_empty(cmdbuf->cur_batch) &&
+       has_gpu_src) {
       panvk_per_arch(cmd_close_batch)(cmdbuf);
       panvk_per_arch(cmd_open_batch)(cmdbuf);
    }
@@ -563,7 +610,16 @@ panvk_reset_cmdbuf(struct vk_command_buffer *vk_cmdbuf,
    memset(cmdbuf->v5_pending_bo_bits, 0, sizeof(cmdbuf->v5_pending_bo_bits));
    memset(cmdbuf->v5_meta_bo_bits, 0, sizeof(cmdbuf->v5_meta_bo_bits));
    cmdbuf->v5_meta_depth = 0;
+   util_dynarray_foreach(&cmdbuf->v5_crc_primed,
+                         struct panvk_v5_crc_state *, st) {
+      if (!cmdbuf->v5_submitted)
+         (*st)->valid = false;
+      if (p_atomic_dec_zero(&(*st)->refcnt))
+         free(*st);
+   }
+   util_dynarray_clear(&cmdbuf->v5_crc_primed);
    cmdbuf->v5_one_time_submit = false;
+   cmdbuf->v5_submitted = false;
    cmdbuf->v5_last_gfx_batch = NULL;
    cmdbuf->v5_last_gfx_set_mask = 0;
    cmdbuf->v5_last_cs_batch = NULL;
@@ -601,6 +657,14 @@ panvk_destroy_cmdbuf(struct vk_command_buffer *vk_cmdbuf)
 #endif
 
 #if PAN_ARCH == 5
+   util_dynarray_foreach(&cmdbuf->v5_crc_primed,
+                         struct panvk_v5_crc_state *, st) {
+      if (!cmdbuf->v5_submitted)
+         (*st)->valid = false;
+      if (p_atomic_dec_zero(&(*st)->refcnt))
+         free(*st);
+   }
+   util_dynarray_fini(&cmdbuf->v5_crc_primed);
    util_dynarray_foreach(&cmdbuf->v5_bos, struct pan_kmod_bo *, bo)
       pan_kmod_bo_put(*bo);
    util_dynarray_fini(&cmdbuf->v5_bos);
@@ -679,6 +743,7 @@ panvk_create_cmdbuf(struct vk_command_pool *vk_pool, VkCommandBufferLevel level,
    list_inithead(&cmdbuf->batches);
 #if PAN_ARCH == 5
    util_dynarray_init(&cmdbuf->v5_bos, NULL);
+   util_dynarray_init(&cmdbuf->v5_crc_primed, NULL);
 #endif
    *cmdbuf_out = &cmdbuf->vk;
    return VK_SUCCESS;
@@ -700,6 +765,7 @@ panvk_per_arch(BeginCommandBuffer)(VkCommandBuffer commandBuffer,
 #if PAN_ARCH == 5
    cmdbuf->v5_one_time_submit =
       (pBeginInfo->flags & VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT) != 0;
+   cmdbuf->v5_submitted = false;
 #endif
 
    return VK_SUCCESS;

@@ -259,6 +259,9 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
    for (uint32_t j = 0; j < submit->command_buffer_count; ++j) {
       struct panvk_cmd_buffer *cmdbuf =
          container_of(submit->command_buffers[j], struct panvk_cmd_buffer, vk);
+#if PAN_ARCH == 5
+      cmdbuf->v5_submitted = true;
+#endif
 
       unsigned base_cap = panvk_pool_num_bos(&cmdbuf->desc_pool) +
                           panvk_pool_num_bos(&cmdbuf->varying_pool) +

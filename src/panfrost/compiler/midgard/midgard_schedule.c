@@ -375,6 +375,10 @@ struct midgard_predicate {
     * allows non-move instructions to get priority on each unit */
    unsigned move_mode;
 
+   /* True when filling an already-open ALU bundle; permits reaching further
+    * back in the worklist strictly for non-pressure-increasing ops. */
+   bool filling_open_alu_bundle;
+
    /* For load/store: how many pipeline registers are in use? The two
     * scheduled instructions cannot use more than the 256-bits of pipeline
     * space available or RA will fail (as it would run out of pipeline
@@ -689,8 +693,13 @@ mir_choose_instruction(midgard_instruction **instructions, uint16_t *liveness,
    }
 
    BITSET_FOREACH_SET(i, worklist, count) {
-      if ((max_active - i) >= max_distance)
-         continue;
+      unsigned dist = max_active - i;
+      if (dist >= max_distance) {
+         if (!predicate->filling_open_alu_bundle || dist >= 96 ||
+             instructions[i]->type != TAG_ALU_4 ||
+             mir_live_effect(liveness, instructions[i], false) > 0)
+            continue;
+      }
 
       if (tag != ~0 && instructions[i]->type != tag)
          continue;
@@ -1266,14 +1275,17 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
       mir_schedule_zs_write(ctx, &predicate, instructions, liveness, worklist,
                             len, branch, &smul, &vadd, &vlut, true);
 
+   predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
    mir_choose_alu(&smul, instructions, liveness, worklist, len, &predicate,
                   UNIT_SMUL);
 
    for (unsigned mode = 1; mode < 3; ++mode) {
+      predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
       predicate.move_mode = mode;
       predicate.no_mask = writeout ? (1 << 3) : 0;
       mir_choose_alu(&vlut, instructions, liveness, worklist, len, &predicate,
                      UNIT_VLUT);
+      predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
       predicate.no_mask = 0;
       mir_choose_alu(&vadd, instructions, liveness, worklist, len, &predicate,
                      UNIT_VADD);
@@ -1282,6 +1294,7 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
    /* Reset */
    predicate.move_mode = 0;
    predicate.exclude = ~0;
+   predicate.filling_open_alu_bundle = false;
 
    mir_update_worklist(worklist, len, instructions, vlut);
    mir_update_worklist(worklist, len, instructions, vadd);
@@ -1304,8 +1317,10 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
    }
 
    /* Stage 2, let's schedule sadd before vmul for writeout */
+   predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
    mir_choose_alu(&sadd, instructions, liveness, worklist, len, &predicate,
                   UNIT_SADD);
+   predicate.filling_open_alu_bundle = false;
 
    /* Check if writeout reads its own register */
 
@@ -1375,8 +1390,10 @@ mir_schedule_alu(compiler_context *ctx, midgard_instruction **instructions,
       }
    }
 
+   predicate.filling_open_alu_bundle = (branch || smul || vadd || vlut || sadd || vmul);
    mir_choose_alu(&vmul, instructions, liveness, worklist, len, &predicate,
                   UNIT_VMUL);
+   predicate.filling_open_alu_bundle = false;
 
    mir_update_worklist(worklist, len, instructions, vmul);
    mir_update_worklist(worklist, len, instructions, sadd);

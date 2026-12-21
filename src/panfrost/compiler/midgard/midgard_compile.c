@@ -533,6 +533,84 @@ void midgard_lower_texture_nir(nir_shader *nir, unsigned gpu_id)
 }
 
 
+static bool
+midgard_is_cmp_op(nir_op op)
+{
+   switch (op) {
+   case nir_op_ieq:
+   case nir_op_ine:
+   case nir_op_ilt:
+   case nir_op_ige:
+   case nir_op_ult:
+   case nir_op_uge:
+   case nir_op_feq:
+   case nir_op_fneu:
+   case nir_op_flt:
+   case nir_op_fge:
+   case nir_op_ieq32:
+   case nir_op_ine32:
+   case nir_op_ilt32:
+   case nir_op_ige32:
+   case nir_op_ult32:
+   case nir_op_uge32:
+   case nir_op_feq32:
+   case nir_op_fneu32:
+   case nir_op_flt32:
+   case nir_op_fge32:
+      return true;
+   default:
+      return false;
+   }
+}
+
+static bool
+midgard_split_multiblock_cmp_instr(nir_builder *b, nir_instr *instr,
+                                   UNUSED void *data)
+{
+   if (instr->type != nir_instr_type_alu)
+      return false;
+
+   nir_alu_instr *alu = nir_instr_as_alu(instr);
+   unsigned comps = alu->def.num_components;
+   if (comps <= 1 || !midgard_is_cmp_op(alu->op))
+      return false;
+   if (nir_op_infos[alu->op].num_inputs != 2)
+      return false;
+
+   bool cross_block = false;
+   nir_foreach_use_including_if(src, &alu->def) {
+      if (nir_src_is_if(src)) {
+         cross_block = true;
+         break;
+      }
+      if (nir_src_parent_instr(src)->block != instr->block) {
+         cross_block = true;
+         break;
+      }
+   }
+   if (!cross_block)
+      return false;
+
+   b->cursor = nir_before_instr(instr);
+   nir_def *scalars[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned c = 0; c < comps; c++) {
+      nir_def *s0 = nir_channel(b, alu->src[0].src.ssa, alu->src[0].swizzle[c]);
+      nir_def *s1 = nir_channel(b, alu->src[1].src.ssa, alu->src[1].swizzle[c]);
+      scalars[c] = nir_build_alu2(b, alu->op, s0, s1);
+      nir_def_as_alu(scalars[c])->fp_math_ctrl = alu->fp_math_ctrl;
+   }
+   nir_def *vec = nir_vec(b, scalars, comps);
+   nir_def_replace(&alu->def, vec);
+   return true;
+}
+
+static bool
+midgard_nir_split_multiblock_comparisons(nir_shader *nir)
+{
+   return nir_shader_instructions_pass(nir, midgard_split_multiblock_cmp_instr,
+                                       nir_metadata_control_flow, NULL);
+}
+
 static void
 optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_accum)
 {
@@ -617,6 +695,16 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_ac
       NIR_PASS(progress, nir, nir_opt_constant_folding);
       NIR_PASS(progress, nir, nir_opt_copy_prop);
    } while (progress);
+
+   /* Split vectorized comparisons used across multiple basic blocks (e.g.
+    * Skia blend-mode switch chains) so nir_opt_sink can push each scalar
+    * comparison and its UBO load directly into the consuming branch block,
+    * freeing a full vec4 live across dozens of blocks and enabling branch
+    * condition fusion. 100% lossless bit-identical semantics. */
+   if (midgard_nir_split_multiblock_comparisons(nir)) {
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
 
    /* Backend scheduler is purely local, so do some global optimizations
     * to reduce register pressure. */

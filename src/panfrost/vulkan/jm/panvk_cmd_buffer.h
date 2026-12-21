@@ -97,6 +97,8 @@ struct panvk_cmd_buffer {
    uint64_t v5_meta_bo_bits[64];
    uint32_t v5_meta_depth;
    bool v5_one_time_submit;
+   bool v5_submitted;
+   struct util_dynarray v5_crc_primed;
    const struct panvk_batch *v5_last_gfx_batch;
    uint32_t v5_last_gfx_set_mask;
    const struct panvk_batch *v5_last_cs_batch;

@@ -695,6 +695,82 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.store);
    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.spill.store);
 
+#if PAN_ARCH == 5
+   {
+      bool can_crc = cmdbuf->v5_one_time_submit &&
+                     cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+                     !cmdbuf->state.gfx.vk_meta &&
+                     pRenderingInfo->colorAttachmentCount == 1 &&
+                     render->layer_count == 1 && render->view_mask == 0 &&
+                     render->fb.nr_samples == 1 &&
+                     pan_fb_is_fully_covered(&render->fb.layout);
+      struct panvk_image *crc_img = NULL;
+      if (can_crc) {
+         const VkRenderingAttachmentInfo *att0 =
+            &pRenderingInfo->pColorAttachments[0];
+         if (att0->imageView != VK_NULL_HANDLE &&
+             att0->storeOp == VK_ATTACHMENT_STORE_OP_STORE &&
+             att0->resolveMode == VK_RESOLVE_MODE_NONE) {
+            VK_FROM_HANDLE(panvk_image_view, iview0, att0->imageView);
+            struct panvk_image *img0 =
+               container_of(iview0->vk.image, struct panvk_image, vk);
+            if (iview0->pview.first_level == 0 &&
+                iview0->pview.first_layer == 0 &&
+                img0->v5_crc_state && !img0->v5_crc_state->disabled &&
+                panvk_priv_mem_bo(img0->v5_crc_mem) != NULL) {
+               struct pan_fb_layout tmp = render->fb.layout;
+               tmp.sample_count = render->fb.nr_samples;
+               GENX(pan_select_fb_tile_size)(&tmp);
+               if (tmp.tile_size_px == 256)
+                  crc_img = img0;
+            }
+         }
+      }
+      if (crc_img) {
+         struct pan_kmod_bo *crc_bo = panvk_priv_mem_bo(crc_img->v5_crc_mem)->bo;
+         if (render->fb.bo_count < ARRAY_SIZE(render->fb.bos)) {
+            render->fb.bos[render->fb.bo_count++] = crc_bo;
+            render->fb.v5_crc_state = crc_img->v5_crc_state;
+            render->fb.v5_crc_base = panvk_priv_mem_dev_addr(crc_img->v5_crc_mem);
+            render->fb.v5_crc_stride_B = crc_img->v5_crc_stride_B;
+            render->fb.v5_crc_active = true;
+         } else {
+            crc_img->v5_crc_state->valid = false;
+         }
+      } else {
+         bool disable_permanently =
+            !cmdbuf->v5_one_time_submit ||
+            cmdbuf->vk.level != VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+         for (uint32_t i = 0; i < pRenderingInfo->colorAttachmentCount; i++) {
+            const VkRenderingAttachmentInfo *att =
+               &pRenderingInfo->pColorAttachments[i];
+            if (att->imageView != VK_NULL_HANDLE &&
+                att->storeOp == VK_ATTACHMENT_STORE_OP_STORE) {
+               VK_FROM_HANDLE(panvk_image_view, iv, att->imageView);
+               struct panvk_image *im =
+                  container_of(iv->vk.image, struct panvk_image, vk);
+               if (im->v5_crc_state) {
+                  im->v5_crc_state->valid = false;
+                  if (disable_permanently)
+                     im->v5_crc_state->disabled = true;
+               }
+            }
+            if (att->resolveImageView != VK_NULL_HANDLE &&
+                att->resolveMode != VK_RESOLVE_MODE_NONE) {
+               VK_FROM_HANDLE(panvk_image_view, rv, att->resolveImageView);
+               struct panvk_image *rim =
+                  container_of(rv->vk.image, struct panvk_image, vk);
+               if (rim->v5_crc_state) {
+                  rim->v5_crc_state->valid = false;
+                  if (disable_permanently)
+                     rim->v5_crc_state->disabled = true;
+               }
+            }
+         }
+      }
+   }
+#endif
+
    /* Try to optimize and remove unnecessary resolves if we can */
    GENX(pan_fb_fold_resolve_into_store)(&render->fb.layout,
                                         &render->fb.resolve,

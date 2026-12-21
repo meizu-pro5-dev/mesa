@@ -91,6 +91,12 @@ struct panvk_rendering_state {
       bool needs_load;
       bool needs_store;
 #endif
+#if PAN_ARCH == 5
+      struct panvk_v5_crc_state *v5_crc_state;
+      uint64_t v5_crc_base;
+      uint32_t v5_crc_stride_B;
+      bool v5_crc_active;
+#endif
    } fb;
 
 #if PAN_ARCH >= 10
@@ -163,6 +169,10 @@ struct panvk_cmd_graphics_state {
       bool required;
 #if PAN_ARCH < 9
       uint64_t rsd;
+#endif
+#if PAN_ARCH == 5
+      uint8_t v5_last_rsd_bytes[512];
+      uint16_t v5_last_rsd_size;
 #endif
    } fs;
 

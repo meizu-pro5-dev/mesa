@@ -474,6 +474,15 @@ struct pan_fb_desc_info {
 
    const struct pan_tls_info *tls;
    const struct pan_tiler_context *tiler_ctx;
+
+   /* Midgard v5 out-of-band Transaction Elimination (16x16 tile CRC64). */
+   struct {
+      uint64_t base;
+      uint32_t row_stride_B;
+      bool present;
+      bool read_enable;
+      bool write_enable;
+   } v5_crc;
 };
 
 #ifdef PAN_ARCH

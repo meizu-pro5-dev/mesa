@@ -486,6 +486,14 @@ pan_fb_get_clean_tile(const struct pan_fb_desc_info *info)
       }
    }
 
+#if PAN_ARCH <= 5
+   if (info->v5_crc.present && info->v5_crc.write_enable &&
+       !info->v5_crc.read_enable &&
+       (!load || load->rts[0].in_bounds_load == PAN_FB_LOAD_NONE)) {
+      ct.rts |= BITFIELD_BIT(0);
+   }
+#endif
+
    if (fb->s_format != PIPE_FORMAT_NONE) {
       ct.s = s_always_load || s_always_store;
 
@@ -532,7 +540,13 @@ emit_zs_crc_desc(const struct pan_fb_desc_info *info,
 #endif
       }
 
-      /* TODO CRC */
+#if PAN_ARCH <= 5
+      if (info->v5_crc.base &&
+          (info->v5_crc.read_enable || info->v5_crc.write_enable)) {
+         cfg.crc.base = info->v5_crc.base;
+         cfg.crc.row_stride = info->v5_crc.row_stride_B;
+      }
+#endif
    }
 
    if (store && store->zs.store) {
@@ -677,7 +691,8 @@ GENX(pan_emit_fb_desc)(const struct pan_fb_desc_info *info, void *out)
    const struct pan_fb_store *store = info->store;
    const struct pan_fb_clean_tile ct = pan_fb_get_clean_tile(info);
 
-   const bool has_zs_crc_ext = pan_fb_has_zs(fb);
+   const bool has_v5_crc = (PAN_ARCH <= 5) && info->v5_crc.present;
+   const bool has_zs_crc_ext = pan_fb_has_zs(fb) || has_v5_crc;
 
    struct mali_framebuffer_packed fbd = {};
 
@@ -777,6 +792,12 @@ GENX(pan_emit_fb_desc)(const struct pan_fb_desc_info *info, void *out)
       }
 
       cfg.has_zs_crc_extension = has_zs_crc_ext;
+#if PAN_ARCH <= 5
+      cfg.crc_read_enable =
+         has_v5_crc && info->v5_crc.base && info->v5_crc.read_enable;
+      cfg.crc_write_enable =
+         has_v5_crc && info->v5_crc.base && info->v5_crc.write_enable;
+#endif
 
 #if PAN_ARCH >= 6
       cfg.tiler = PAN_ARCH >= 9 ? info->tiler_ctx->valhall.desc
