@@ -369,6 +369,58 @@ panvk_get_nir_options(UNUSED struct vk_physical_device *vk_pdev,
 
 #if PAN_ARCH == 5
 static bool
+panvk_v5_vectorize_ubo_qwords(nir_shader *nir)
+{
+   bool progress = false;
+   nir_foreach_function_impl(impl, nir) {
+      nir_builder b = nir_builder_create(impl);
+      bool impl_prog = false;
+      nir_foreach_block(block, impl) {
+         nir_foreach_instr_safe(instr, block) {
+            if (instr->type != nir_instr_type_intrinsic)
+               continue;
+            nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->intrinsic != nir_intrinsic_load_ubo)
+               continue;
+            if (intr->def.bit_size != 32 ||
+                !nir_src_is_const(intr->src[0]) ||
+                !nir_src_is_const(intr->src[1]))
+               continue;
+            uint32_t off = (uint32_t)nir_src_as_uint(intr->src[1]);
+            unsigned ncomp = intr->def.num_components;
+            if ((off & 3u) != 0 || (off & 0xfu) + ncomp * 4u > 16u)
+               continue;
+            if (ncomp == 4 && (off & 0xfu) == 0)
+               continue;
+
+            uint32_t qoff = off & ~0xfu;
+            unsigned first_c = (off & 0xfu) >> 2;
+            b.cursor = nir_before_instr(instr);
+            nir_def *q = nir_load_ubo(
+               &b, 4, 32, intr->src[0].ssa, nir_imm_int(&b, (int)qoff),
+               .align_mul = 16, .align_offset = 0,
+               .range_base = qoff, .range = 16);
+            nir_def *res =
+               nir_channels(&b, q, BITFIELD_RANGE(first_c, ncomp));
+            nir_def_replace(&intr->def, res);
+            impl_prog = true;
+         }
+      }
+      if (impl_prog) {
+         nir_progress(true, impl, nir_metadata_control_flow);
+         progress = true;
+      }
+   }
+   if (progress) {
+      NIR_PASS(_, nir, nir_opt_cse);
+      NIR_PASS(_, nir, nir_opt_dce);
+   }
+   return progress;
+}
+#endif
+
+#if PAN_ARCH == 5
+static bool
 panvk_v5_fp16_mediump_enabled(void)
 {
    static int cached = -1;
@@ -469,12 +521,79 @@ panvk_v5_lower_subgroup_size_1_instr(nir_builder *b, nir_intrinsic_instr *intr,
 }
 #endif
 
+#if PAN_ARCH == 5
+/* Lower SPIR-V RelaxedPrecision (mediump/lowp) local pure-float variables to
+ * float16_t before nir_lower_io_vars_to_temporaries so fragment outputs stay
+ * float32 for Midgard fixed-function writeout and integer variables stay 32-bit.
+ */
+static void
+panvk_v5_lower_mediump_float_vars(nir_shader *nir)
+{
+   if (nir->info.stage != MESA_SHADER_FRAGMENT ||
+       !panvk_v5_fp16_mediump_enabled())
+      return;
+
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
+   NIR_PASS(_, nir, nir_split_var_copies);
+   NIR_PASS(_, nir, nir_lower_var_copies);
+
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   if (!impl)
+      return;
+
+   unsigned count = 0;
+   bool has_float_mp = false;
+   nir_foreach_function_temp_variable(var, impl) {
+      count++;
+      if (var->data.precision == GLSL_PRECISION_MEDIUM ||
+          var->data.precision == GLSL_PRECISION_LOW) {
+         const struct glsl_type *t = glsl_without_array(var->type);
+         if (glsl_get_base_type(t) == GLSL_TYPE_FLOAT &&
+             glsl_get_bit_size(t) == 32)
+            has_float_mp = true;
+      }
+   }
+   if (!has_float_mp)
+      return;
+
+   uint8_t *saved_prec = calloc(count, sizeof(uint8_t));
+   if (!saved_prec)
+      return;
+
+   unsigned idx = 0;
+   nir_foreach_function_temp_variable(var, impl) {
+      saved_prec[idx] = var->data.precision;
+      if (var->data.precision == GLSL_PRECISION_MEDIUM ||
+          var->data.precision == GLSL_PRECISION_LOW) {
+         const struct glsl_type *t = glsl_without_array(var->type);
+         if (glsl_get_base_type(t) != GLSL_TYPE_FLOAT ||
+             glsl_get_bit_size(t) != 32) {
+            var->data.precision = GLSL_PRECISION_HIGH;
+         }
+      }
+      idx++;
+   }
+
+   NIR_PASS(_, nir, nir_lower_mediump_vars, nir_var_function_temp);
+
+   idx = 0;
+   nir_foreach_function_temp_variable(var, impl) {
+      var->data.precision = saved_prec[idx++];
+   }
+   free(saved_prec);
+}
+#endif
+
 static void
 panvk_preprocess_nir(struct vk_physical_device *vk_pdev,
                      nir_shader *nir,
                      UNUSED const struct vk_pipeline_robustness_state *rs)
 {
    struct panvk_physical_device *pdev = to_panvk_physical_device(vk_pdev);
+
+#if PAN_ARCH == 5
+   panvk_v5_lower_mediump_float_vars(nir);
+#endif
 
    /* Ensure to regroup output variables at the same location */
    if (nir->info.stage == MESA_SHADER_FRAGMENT)
@@ -1065,6 +1184,7 @@ panvk_compile_nir(struct panvk_device *dev, nir_shader *nir,
       nir_progress(true, nir_shader_get_entrypoint(nir),
                    nir_metadata_control_flow);
       nir->info.num_ubos = MAX2(nir->info.num_ubos, push_ubo + 1);
+      panvk_v5_vectorize_ubo_qwords(nir);
       if (nir->info.stage == MESA_SHADER_VERTEX ||
           nir->info.stage == MESA_SHADER_FRAGMENT) {
          uint32_t n_ubos = MIN2(nir->info.num_ubos, 32u);

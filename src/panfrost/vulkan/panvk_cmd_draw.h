@@ -99,6 +99,17 @@ struct panvk_rendering_state {
 #endif
    } fb;
 
+#if PAN_ARCH == 5
+   /* Exact per-value upper-bound pixel bounding boxes [min, max) for stencil
+    * values 1..255 when a primary render pass clears stencil to 0 across the
+    * full attachment. Used to tighten full-screen stencil-clipped draws. */
+   struct panvk_v5_stencil_rect {
+      uint16_t min_x, min_y, max_x, max_y;
+   } v5_stencil_bbox[256];
+   uint64_t v5_stencil_present[4];
+   bool v5_stencil_track_valid;
+#endif
+
 #if PAN_ARCH >= 10
    struct pan_ptr fbds;
    uint64_t tiler;

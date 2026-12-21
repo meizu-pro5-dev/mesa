@@ -749,8 +749,8 @@ optimise_nir(nir_shader *nir, unsigned quirks, bool is_blend, bool allow_fp16_ac
       NIR_PASS(progress, nir, nir_opt_cse);
 
       nir_opt_peephole_select_options peephole_select_options = {
-         .limit = 64,
-         .expensive_alu_ok = true,
+         .limit = (nir->info.stage == MESA_SHADER_FRAGMENT) ? 6 : 64,
+         .expensive_alu_ok = (nir->info.stage != MESA_SHADER_FRAGMENT),
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
       NIR_PASS(progress, nir, nir_opt_algebraic);

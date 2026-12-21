@@ -472,6 +472,45 @@ panvk_per_arch(CmdClearAttachments)(VkCommandBuffer commandBuffer,
    vk_meta_clear_attachments(&cmdbuf->vk, &dev->meta, &render, attachmentCount,
                              pAttachments, rectCount, pRects);
    meta_gfx_end(cmdbuf, &save);
+#if PAN_ARCH == 5
+   if (cmdbuf->state.gfx.render.v5_stencil_track_valid) {
+      struct panvk_rendering_state *rs_st = &cmdbuf->state.gfx.render;
+      for (uint32_t a = 0; a < attachmentCount; a++) {
+         if (!(pAttachments[a].aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT))
+            continue;
+         uint8_t cval = pAttachments[a].clearValue.depthStencil.stencil & 0xff;
+         if (cval != 0)
+            continue;
+         for (uint32_t r = 0; r < rectCount; r++) {
+            if (pRects[r].baseArrayLayer != 0 || pRects[r].layerCount == 0)
+               continue;
+            int cx0 = MAX2(0, pRects[r].rect.offset.x);
+            int cy0 = MAX2(0, pRects[r].rect.offset.y);
+            int cx1 = MIN2((int)rs_st->fb.layout.width_px,
+                           pRects[r].rect.offset.x + (int)pRects[r].rect.extent.width);
+            int cy1 = MIN2((int)rs_st->fb.layout.height_px,
+                           pRects[r].rect.offset.y + (int)pRects[r].rect.extent.height);
+            if (cx0 >= cx1 || cy0 >= cy1)
+               continue;
+            for (unsigned w = 0; w < 4; w++) {
+               uint64_t m = rs_st->v5_stencil_present[w];
+               while (m) {
+                  int bit = u_bit_scan64(&m);
+                  unsigned v = w * 64 + (unsigned)bit;
+                  if (v == 0)
+                     continue;
+                  if (cx0 <= (int)rs_st->v5_stencil_bbox[v].min_x &&
+                      cy0 <= (int)rs_st->v5_stencil_bbox[v].min_y &&
+                      cx1 >= (int)rs_st->v5_stencil_bbox[v].max_x &&
+                      cy1 >= (int)rs_st->v5_stencil_bbox[v].max_y) {
+                     rs_st->v5_stencil_present[w] &= ~(1ULL << bit);
+                  }
+               }
+            }
+         }
+      }
+   }
+#endif
 }
 
 VKAPI_ATTR void VKAPI_CALL

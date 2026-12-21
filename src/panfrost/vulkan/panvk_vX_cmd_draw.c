@@ -696,6 +696,21 @@ panvk_per_arch(cmd_init_render_state)(struct panvk_cmd_buffer *cmdbuf,
    GENX(pan_align_fb_tiling_area)(&render->fb.layout, &render->fb.spill.store);
 
 #if PAN_ARCH == 5
+   memset(render->v5_stencil_present, 0, sizeof(render->v5_stencil_present));
+   render->v5_stencil_track_valid =
+      s_att != NULL &&
+      !(pRenderingInfo->flags &
+        (VK_RENDERING_RESUMING_BIT |
+         VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)) &&
+      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&
+      !cmdbuf->state.gfx.vk_meta &&
+      render->layer_count == 1 && render->view_mask == 0 &&
+      s_att->loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR &&
+      (s_att->clearValue.depthStencil.stencil & 0xff) == 0 &&
+      pRenderingInfo->renderArea.offset.x == 0 &&
+      pRenderingInfo->renderArea.offset.y == 0 &&
+      pRenderingInfo->renderArea.extent.width >= render->fb.layout.width_px &&
+      pRenderingInfo->renderArea.extent.height >= render->fb.layout.height_px;
    {
       bool can_crc = cmdbuf->v5_one_time_submit &&
                      cmdbuf->vk.level == VK_COMMAND_BUFFER_LEVEL_PRIMARY &&

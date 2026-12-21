@@ -55,6 +55,8 @@ struct libpan_draw_helper_attrib_info;
 
 struct panvk_draw_data {
 #if PAN_ARCH == 5
+   bool v5_use_tight_scissor;
+   VkRect2D v5_tight_scissor;
    bool v5_deindexed;
    int32_t v5_base_vertex_offset;
    uint64_t v5_vertex_ids;
@@ -376,7 +378,7 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
          cfg.properties.work_register_count = MAX2(fs_info->work_reg_count, binfo->work_reg_count);
          cfg.legacy_blend_shader = binfo->legacy_shader;
          bool force_ez_with_discard = !test_z && !test_s && !oq;
-         cfg.properties.shader_reads_tilebuffer = fs_info->fs.outputs_read || binfo->any_dest_read ||
+         cfg.properties.shader_reads_tilebuffer = fs_info->fs.outputs_read ||
             (force_ez_with_discard && fs_info->fs.can_discard);
          cfg.properties.shader_contains_discard = !force_ez_with_discard && fs_info->fs.can_discard;
          cfg.multisample_misc.evaluate_per_sample =
@@ -427,8 +429,25 @@ panvk_draw_prepare_fs_rsd(struct panvk_cmd_buffer *cmdbuf,
       cfg.stencil_front.mask = ds->stencil.front.compare_mask;
       cfg.stencil_back.mask = ds->stencil.back.compare_mask;
 
+#if PAN_ARCH == 5
+      bool front_writes_s =
+         test_s &&
+         (ds->stencil.front.op.fail != VK_STENCIL_OP_KEEP ||
+          ds->stencil.front.op.pass != VK_STENCIL_OP_KEEP ||
+          ds->stencil.front.op.depth_fail != VK_STENCIL_OP_KEEP);
+      bool back_writes_s =
+         test_s &&
+         (ds->stencil.back.op.fail != VK_STENCIL_OP_KEEP ||
+          ds->stencil.back.op.pass != VK_STENCIL_OP_KEEP ||
+          ds->stencil.back.op.depth_fail != VK_STENCIL_OP_KEEP);
+      cfg.stencil_mask_misc.stencil_mask_front =
+         front_writes_s ? ds->stencil.front.write_mask : 0;
+      cfg.stencil_mask_misc.stencil_mask_back =
+         back_writes_s ? ds->stencil.back.write_mask : 0;
+#else
       cfg.stencil_mask_misc.stencil_mask_front = ds->stencil.front.write_mask;
       cfg.stencil_mask_misc.stencil_mask_back = ds->stencil.back.write_mask;
+#endif
 
       cfg.stencil_front.reference_value = ds->stencil.front.reference;
       cfg.stencil_back.reference_value = ds->stencil.back.reference;
@@ -900,8 +919,9 @@ panvk_draw_prepare_attributes(struct panvk_cmd_buffer *cmdbuf,
 }
 
 static void
-panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
-                    struct mali_viewport_packed *vpd)
+panvk_emit_viewport_ex(struct panvk_cmd_buffer *cmdbuf,
+                       const VkRect2D *override_scissor,
+                       struct mali_viewport_packed *vpd)
 {
    const struct vk_viewport_state *vp = &cmdbuf->vk.dynamic_graphics_state.vp;
 
@@ -909,7 +929,7 @@ panvk_emit_viewport(struct panvk_cmd_buffer *cmdbuf,
       return;
 
    const VkViewport *viewport = &vp->viewports[0];
-   const VkRect2D *scissor = &vp->scissors[0];
+   const VkRect2D *scissor = override_scissor ? override_scissor : &vp->scissors[0];
    float minz, maxz;
    panvk_depth_range(&cmdbuf->state.gfx, &cmdbuf->vk.dynamic_graphics_state.vp,
                      &minz, &maxz);
@@ -976,9 +996,20 @@ panvk_draw_prepare_viewport(struct panvk_cmd_buffer *cmdbuf,
       if (!vp.gpu)
          return VK_ERROR_OUT_OF_DEVICE_MEMORY;
 
-      panvk_emit_viewport(cmdbuf, vp.cpu);
+      panvk_emit_viewport_ex(cmdbuf, NULL, vp.cpu);
       cmdbuf->state.gfx.vpd = vp.gpu;
    }
+
+#if PAN_ARCH == 5
+   if (draw->v5_use_tight_scissor) {
+      struct pan_ptr vp = panvk_cmd_alloc_desc(cmdbuf, VIEWPORT);
+      if (!vp.gpu)
+         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+      panvk_emit_viewport_ex(cmdbuf, &draw->v5_tight_scissor, vp.cpu);
+      draw->viewport = vp.gpu;
+      return VK_SUCCESS;
+   }
+#endif
 
    draw->viewport = cmdbuf->state.gfx.vpd;
    return VK_SUCCESS;
@@ -1642,6 +1673,310 @@ prepare_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
    return VK_SUCCESS;
 }
 
+#if PAN_ARCH == 5
+static inline bool
+panvk_v5_stencil_cmp(VkCompareOp op, uint8_t s_val, uint8_t ref, uint8_t mask)
+{
+   /* Vulkan 1.3 spec 28.9: reference is first operand, destination stencil is second. */
+   uint8_t lhs = ref & mask;
+   uint8_t rhs = s_val & mask;
+   switch (op) {
+   case VK_COMPARE_OP_NEVER:
+      return false;
+   case VK_COMPARE_OP_LESS:
+      return lhs < rhs;
+   case VK_COMPARE_OP_EQUAL:
+      return lhs == rhs;
+   case VK_COMPARE_OP_LESS_OR_EQUAL:
+      return lhs <= rhs;
+   case VK_COMPARE_OP_GREATER:
+      return lhs > rhs;
+   case VK_COMPARE_OP_NOT_EQUAL:
+      return lhs != rhs;
+   case VK_COMPARE_OP_GREATER_OR_EQUAL:
+      return lhs >= rhs;
+   case VK_COMPARE_OP_ALWAYS:
+   default:
+      return true;
+   }
+}
+
+static inline uint8_t
+panvk_v5_stencil_apply_op(VkStencilOp op, uint8_t cur, uint8_t ref, uint8_t wmask)
+{
+   uint8_t res;
+   switch (op) {
+   case VK_STENCIL_OP_KEEP:
+      return cur;
+   case VK_STENCIL_OP_ZERO:
+      res = 0;
+      break;
+   case VK_STENCIL_OP_REPLACE:
+      res = ref;
+      break;
+   case VK_STENCIL_OP_INCREMENT_AND_CLAMP:
+      res = cur < 255 ? (uint8_t)(cur + 1) : 255;
+      break;
+   case VK_STENCIL_OP_DECREMENT_AND_CLAMP:
+      res = cur > 0 ? (uint8_t)(cur - 1) : 0;
+      break;
+   case VK_STENCIL_OP_INVERT:
+      res = (uint8_t)~cur;
+      break;
+   case VK_STENCIL_OP_INCREMENT_AND_WRAP:
+      res = (uint8_t)(cur + 1);
+      break;
+   case VK_STENCIL_OP_DECREMENT_AND_WRAP:
+      res = (uint8_t)(cur - 1);
+      break;
+   default:
+      res = cur;
+      break;
+   }
+   return (cur & ~wmask) | (res & wmask);
+}
+
+static inline void
+panvk_v5_stencil_union_bbox(struct panvk_rendering_state *render, uint8_t val,
+                            uint16_t x0, uint16_t y0, uint16_t x1, uint16_t y1)
+{
+   if (val == 0 || x0 >= x1 || y0 >= y1)
+      return;
+   unsigned w = val >> 6;
+   uint64_t bit = 1ULL << (val & 63);
+   if (!(render->v5_stencil_present[w] & bit)) {
+      render->v5_stencil_bbox[val].min_x = x0;
+      render->v5_stencil_bbox[val].min_y = y0;
+      render->v5_stencil_bbox[val].max_x = x1;
+      render->v5_stencil_bbox[val].max_y = y1;
+      render->v5_stencil_present[w] |= bit;
+   } else {
+      render->v5_stencil_bbox[val].min_x = MIN2(render->v5_stencil_bbox[val].min_x, x0);
+      render->v5_stencil_bbox[val].min_y = MIN2(render->v5_stencil_bbox[val].min_y, y0);
+      render->v5_stencil_bbox[val].max_x = MAX2(render->v5_stencil_bbox[val].max_x, x1);
+      render->v5_stencil_bbox[val].max_y = MAX2(render->v5_stencil_bbox[val].max_y, y1);
+   }
+}
+
+/* Returns true if the draw is 100% stencil-culled and can be skipped completely. */
+static bool
+panvk_v5_process_stencil_draw(struct panvk_cmd_buffer *cmdbuf,
+                              struct panvk_draw_data *draw)
+{
+   struct panvk_rendering_state *render = &cmdbuf->state.gfx.render;
+   if (!render->v5_stencil_track_valid)
+      return false;
+
+   if (!has_stencil_att(cmdbuf))
+      return false;
+
+   const struct vk_dynamic_graphics_state *dyns =
+      &cmdbuf->vk.dynamic_graphics_state;
+   const struct vk_depth_stencil_state *ds = &dyns->ds;
+   if (!ds->stencil.test_enable)
+      return false;
+
+   if (dyns->rs.rasterizer_discard_enable || dyns->vp.viewport_count < 1 ||
+       dyns->vp.scissor_count < 1)
+      return false;
+
+   const struct panvk_shader_variant *fs =
+      panvk_shader_only_variant(get_fs(cmdbuf));
+   if (fs && (fs->info.outputs_written & BITFIELD64_BIT(FRAG_RESULT_STENCIL))) {
+      render->v5_stencil_track_valid = false;
+      return false;
+   }
+
+   /* Compute draw's effective half-open pixel bounds [dx0, dx1) x [dy0, dy1) */
+   const VkViewport *viewport = &dyns->vp.viewports[0];
+   const VkRect2D *scissor = &dyns->vp.scissors[0];
+   const struct pan_fb_layout *fb = &render->fb.layout;
+   int dx0 = (int)viewport->x;
+   int dx1 = (int)(viewport->x + viewport->width);
+   int dy0 = MIN2((int)viewport->y, (int)(viewport->y + viewport->height));
+   int dy1 = MAX2((int)viewport->y, (int)(viewport->y + viewport->height));
+
+   dx0 = MAX2(dx0, MAX2(0, scissor->offset.x));
+   dy0 = MAX2(dy0, MAX2(0, scissor->offset.y));
+   dx1 = MIN2(dx1, scissor->offset.x + (int)scissor->extent.width);
+   dy1 = MIN2(dy1, scissor->offset.y + (int)scissor->extent.height);
+   if (fb->width_px && fb->height_px) {
+      dx1 = MIN2(dx1, (int)fb->width_px);
+      dy1 = MIN2(dy1, (int)fb->height_px);
+   }
+   if (dx0 >= dx1 || dy0 >= dy1)
+      return false;
+
+   const VkPrimitiveTopology topo = dyns->ia.primitive_topology;
+   const bool is_tri =
+      topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+      topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
+      topo == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
+      topo == VK_PRIMITIVE_TOPOLOGY_META_RECT_LIST_MESA;
+   const bool check_front = !is_tri || !(dyns->rs.cull_mode & VK_CULL_MODE_FRONT_BIT);
+   const bool check_back = is_tri && !(dyns->rs.cull_mode & VK_CULL_MODE_BACK_BIT);
+   if (!check_front && !check_back)
+      return false;
+
+   const bool front_wr =
+      check_front && (ds->stencil.front.write_mask & 0xff) != 0 &&
+      (ds->stencil.front.op.fail != VK_STENCIL_OP_KEEP ||
+       ds->stencil.front.op.pass != VK_STENCIL_OP_KEEP ||
+       ds->stencil.front.op.depth_fail != VK_STENCIL_OP_KEEP);
+   const bool back_wr =
+      check_back && (ds->stencil.back.write_mask & 0xff) != 0 &&
+      (ds->stencil.back.op.fail != VK_STENCIL_OP_KEEP ||
+       ds->stencil.back.op.pass != VK_STENCIL_OP_KEEP ||
+       ds->stencil.back.op.depth_fail != VK_STENCIL_OP_KEEP);
+
+   if (!front_wr && !back_wr) {
+      /* Read-only stencil test: check if stencil == 0 fails on all active faces */
+      if (cmdbuf->state.gfx.occlusion_query.mode != MALI_OCCLUSION_MODE_DISABLED ||
+          (fs && fs->info.writes_global))
+         return false;
+
+      bool zero_passes = false;
+      if (check_front &&
+          panvk_v5_stencil_cmp(ds->stencil.front.op.compare, 0,
+                               ds->stencil.front.reference & 0xff,
+                               ds->stencil.front.compare_mask & 0xff))
+         zero_passes = true;
+      if (check_back &&
+          panvk_v5_stencil_cmp(ds->stencil.back.op.compare, 0,
+                               ds->stencil.back.reference & 0xff,
+                               ds->stencil.back.compare_mask & 0xff))
+         zero_passes = true;
+
+      if (zero_passes)
+         return false;
+
+      /* Union bboxes of all non-zero stencil values v in 1..255 that pass */
+      int ux0 = INT32_MAX, uy0 = INT32_MAX, ux1 = -1, uy1 = -1;
+      for (unsigned w = 0; w < 4; w++) {
+         uint64_t m = render->v5_stencil_present[w];
+         while (m) {
+            int bit = u_bit_scan64(&m);
+            unsigned v = w * 64 + (unsigned)bit;
+            if (v == 0)
+               continue;
+            bool passes = false;
+            if (check_front &&
+                panvk_v5_stencil_cmp(ds->stencil.front.op.compare, (uint8_t)v,
+                                     ds->stencil.front.reference & 0xff,
+                                     ds->stencil.front.compare_mask & 0xff))
+               passes = true;
+            if (!passes && check_back &&
+                panvk_v5_stencil_cmp(ds->stencil.back.op.compare, (uint8_t)v,
+                                     ds->stencil.back.reference & 0xff,
+                                     ds->stencil.back.compare_mask & 0xff))
+               passes = true;
+            if (passes) {
+               ux0 = MIN2(ux0, (int)render->v5_stencil_bbox[v].min_x);
+               uy0 = MIN2(uy0, (int)render->v5_stencil_bbox[v].min_y);
+               ux1 = MAX2(ux1, (int)render->v5_stencil_bbox[v].max_x);
+               uy1 = MAX2(uy1, (int)render->v5_stencil_bbox[v].max_y);
+            }
+         }
+      }
+
+      int tx0 = MAX2(dx0, ux0);
+      int ty0 = MAX2(dy0, uy0);
+      int tx1 = MIN2(dx1, ux1);
+      int ty1 = MIN2(dy1, uy1);
+      if (tx0 >= tx1 || ty0 >= ty1)
+         return true; /* 100% of pixels in draw_sc fail stencil with KEEP! */
+
+      if (tx0 > dx0 || ty0 > dy0 || tx1 < dx1 || ty1 < dy1) {
+         draw->v5_use_tight_scissor = true;
+         draw->v5_tight_scissor = (VkRect2D){
+            .offset = { .x = tx0, .y = ty0 },
+            .extent = { .width = (uint32_t)(tx1 - tx0),
+                        .height = (uint32_t)(ty1 - ty0) },
+         };
+      }
+      return false;
+   }
+
+   /* Stencil-modifying draw: snapshot existing present values so cascading updates
+    * within a single draw don't chain onto newly added values. */
+   uint64_t snap_present[4];
+   memcpy(snap_present, render->v5_stencil_present, sizeof(snap_present));
+   struct panvk_v5_stencil_rect snap_bbox[256];
+   for (unsigned w = 0; w < 4; w++) {
+      uint64_t m = snap_present[w];
+      while (m) {
+         int bit = u_bit_scan64(&m);
+         unsigned v = w * 64 + (unsigned)bit;
+         snap_bbox[v] = render->v5_stencil_bbox[v];
+      }
+   }
+
+   const struct vk_stencil_test_face_state *faces[2] = {
+      front_wr ? &ds->stencil.front : NULL,
+      back_wr ? &ds->stencil.back : NULL,
+   };
+
+   for (unsigned fi = 0; fi < 2; fi++) {
+      const struct vk_stencil_test_face_state *f = faces[fi];
+      if (!f)
+         continue;
+      uint8_t ref = f->reference & 0xff;
+      uint8_t cmask = f->compare_mask & 0xff;
+      uint8_t wmask = f->write_mask & 0xff;
+
+      /* Transition from stencil_val == 0 anywhere inside [dx0, dx1) x [dy0, dy1) */
+      if (panvk_v5_stencil_cmp(f->op.compare, 0, ref, cmask)) {
+         if (f->op.pass != VK_STENCIL_OP_KEEP) {
+            uint8_t nv = panvk_v5_stencil_apply_op(f->op.pass, 0, ref, wmask);
+            panvk_v5_stencil_union_bbox(render, nv, dx0, dy0, dx1, dy1);
+         }
+         if (has_depth_att(cmdbuf) && ds->depth.test_enable &&
+             f->op.depth_fail != VK_STENCIL_OP_KEEP) {
+            uint8_t nv = panvk_v5_stencil_apply_op(f->op.depth_fail, 0, ref, wmask);
+            panvk_v5_stencil_union_bbox(render, nv, dx0, dy0, dx1, dy1);
+         }
+      } else if (f->op.fail != VK_STENCIL_OP_KEEP) {
+         uint8_t nv = panvk_v5_stencil_apply_op(f->op.fail, 0, ref, wmask);
+         panvk_v5_stencil_union_bbox(render, nv, dx0, dy0, dx1, dy1);
+      }
+
+      /* Transitions from existing non-zero stencil values overlapping [dx0..dx1) */
+      for (unsigned w = 0; w < 4; w++) {
+         uint64_t m = snap_present[w];
+         while (m) {
+            int bit = u_bit_scan64(&m);
+            unsigned v = w * 64 + (unsigned)bit;
+            if (v == 0)
+               continue;
+            int ix0 = MAX2(dx0, (int)snap_bbox[v].min_x);
+            int iy0 = MAX2(dy0, (int)snap_bbox[v].min_y);
+            int ix1 = MIN2(dx1, (int)snap_bbox[v].max_x);
+            int iy1 = MIN2(dy1, (int)snap_bbox[v].max_y);
+            if (ix0 >= ix1 || iy0 >= iy1)
+               continue;
+
+            if (panvk_v5_stencil_cmp(f->op.compare, (uint8_t)v, ref, cmask)) {
+               if (f->op.pass != VK_STENCIL_OP_KEEP) {
+                  uint8_t nv = panvk_v5_stencil_apply_op(f->op.pass, (uint8_t)v, ref, wmask);
+                  panvk_v5_stencil_union_bbox(render, nv, ix0, iy0, ix1, iy1);
+               }
+               if (has_depth_att(cmdbuf) && ds->depth.test_enable &&
+                   f->op.depth_fail != VK_STENCIL_OP_KEEP) {
+                  uint8_t nv = panvk_v5_stencil_apply_op(f->op.depth_fail, (uint8_t)v, ref, wmask);
+                  panvk_v5_stencil_union_bbox(render, nv, ix0, iy0, ix1, iy1);
+               }
+            } else if (f->op.fail != VK_STENCIL_OP_KEEP) {
+               uint8_t nv = panvk_v5_stencil_apply_op(f->op.fail, (uint8_t)v, ref, wmask);
+               panvk_v5_stencil_union_bbox(render, nv, ix0, iy0, ix1, iy1);
+            }
+         }
+      }
+   }
+
+   return false;
+}
+#endif
+
 static void
 panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
 {
@@ -1664,9 +1999,13 @@ panvk_cmd_draw(struct panvk_cmd_buffer *cmdbuf, struct panvk_draw_data *draw)
       gfx_state_set_dirty(cmdbuf, FS);
       gfx_state_set_dirty(cmdbuf, FS_PUSH_UNIFORMS);
    }
+   if (panvk_v5_process_stencil_draw(cmdbuf, draw)) {
+      cmdbuf->state.gfx.fs.required = prev_fs_req;
+      return;
+   }
 #endif
 
-   result = prepare_draw(cmdbuf, draw);
+      result = prepare_draw(cmdbuf, draw);
    if (result != VK_SUCCESS)
       return;
 
@@ -2381,6 +2720,9 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
    /* When resuming from a suspended pass, the state should be unchanged. */
    if (resuming && cmdbuf->cur_batch) {
       state->render.flags = pRenderingInfo->flags;
+#if PAN_ARCH == 5
+      state->render.v5_stencil_track_valid = false;
+#endif
    } else {
       /* If we're not resuming, cur_batch should be NULL.  However, this
        * currently isn't true because of how events are implemented.
@@ -2452,7 +2794,7 @@ panvk_per_arch(CmdBeginRendering)(VkCommandBuffer commandBuffer,
 #endif
 
       panvk_per_arch(cmd_init_render_state)(cmdbuf, pRenderingInfo);
-      cmdbuf->state.gfx.render.fb.needs_load = !resuming;
+cmdbuf->state.gfx.render.fb.needs_load = !resuming;
    }
 
    if (!cmdbuf->cur_batch)

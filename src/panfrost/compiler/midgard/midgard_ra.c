@@ -2277,9 +2277,12 @@ r22_solution_port_conflicts(const struct lcra_state *l, unsigned temp_count)
 }
 
 static struct lcra_state *
-allocate_registers(compiler_context *ctx, bool *spilled)
+allocate_registers_ex(compiler_context *ctx, bool *spilled,
+                      unsigned wr_cap_override)
 {
    unsigned max_wr = max_work_registers(ctx);
+   if (wr_cap_override > 0 && wr_cap_override < max_wr)
+      max_wr = wr_cap_override;
    bool legacy = use_legacy_ra();
 
    struct lcra_state *l = build_ra_state(ctx, max_wr, legacy);
@@ -2378,6 +2381,12 @@ done:
    free(precolored);
    *spilled = !solved;
    return l;
+}
+
+static struct lcra_state *
+allocate_registers(compiler_context *ctx, bool *spilled)
+{
+   return allocate_registers_ex(ctx, spilled, 0);
 }
 
 /* ============================================================================
@@ -3009,7 +3018,7 @@ r22_pick_remat_ubo_node(compiler_context *ctx, struct lcra_state *l,
       if (l->class[u] != REG_CLASS_WORK) continue;
       if (l->spill_cost[u] < 0) continue;
       if (def_cnt[u] != 1) continue;
-      if (use_bundles[u] == 0 || use_bundles[u] > 4) continue;
+      if (use_bundles[u] == 0 || use_bundles[u] > 6) continue;
       if (peak_hits[u] == 0) continue;
 
       midgard_instruction *def = def_ins[u];
@@ -3146,6 +3155,62 @@ mir_remat_ubo_node(compiler_context *ctx, unsigned node,
    }
 }
 
+static void
+r22_filter_occ8_spills(compiler_context *ctx, struct lcra_state *st,
+                       uint16_t *out_touches)
+{
+   unsigned max_blk = 0;
+   mir_foreach_block(ctx, _blk) {
+      midgard_block *blk = (midgard_block *)_blk;
+      if ((unsigned)blk->name + 1 > max_blk)
+         max_blk = (unsigned)blk->name + 1;
+   }
+   unsigned *depth = calloc(max_blk + 1, sizeof(unsigned));
+   uint8_t *in_loop = calloc(ctx->temp_count + 1, 1);
+   memset(out_touches, 0, ctx->temp_count * sizeof(uint16_t));
+
+   mir_foreach_block(ctx, _blk) {
+      midgard_block *blk = (midgard_block *)_blk;
+      for (unsigned s = 0; s < ARRAY_SIZE(blk->successors); ++s) {
+         midgard_block *succ = blk->successors[s];
+         if (succ && succ->name <= blk->name) {
+            for (unsigned b = succ->name; b <= (unsigned)blk->name && b < max_blk; ++b)
+               depth[b]++;
+         }
+      }
+   }
+
+   mir_foreach_block(ctx, _blk) {
+      midgard_block *blk = (midgard_block *)_blk;
+      bool looped = ((unsigned)blk->name < max_blk) && (depth[blk->name] > 0);
+      mir_foreach_instr_in_block(blk, ins) {
+         if (ins->dest < ctx->temp_count) {
+            if (out_touches[ins->dest] < UINT16_MAX)
+               out_touches[ins->dest]++;
+            if (looped)
+               in_loop[ins->dest] = 1;
+         }
+         mir_foreach_src(ins, s) {
+            unsigned src = ins->src[s];
+            if (src < ctx->temp_count) {
+               if (out_touches[src] < UINT16_MAX)
+                  out_touches[src]++;
+               if (looped)
+                  in_loop[src] = 1;
+            }
+         }
+      }
+   }
+
+   for (unsigned i = 0; i < ctx->temp_count; ++i) {
+      if (in_loop[i] || out_touches[i] == 0 || out_touches[i] > 16)
+         lcra_set_node_spill_cost(st, i, -1);
+   }
+
+   free(in_loop);
+   free(depth);
+}
+
 void
 mir_ra(compiler_context *ctx)
 {
@@ -3169,7 +3234,7 @@ mir_ra(compiler_context *ctx)
          unsigned c8_uses = 0;
          signed c8_node =
             (!l->legacy && l->spill_class == REG_CLASS_WORK &&
-             uniforms == 16 && cliff8_remats < 4 && use_remat_ubo())
+             uniforms >= 15 && cliff8_remats < 8 && use_remat_ubo())
                ? r22_pick_remat_ubo_node(ctx, l, 8, &c8_def, &c8_blk, &c8_uses)
                : -1;
 
@@ -3177,7 +3242,7 @@ mir_ra(compiler_context *ctx)
             mir_remat_ubo_node(ctx, (unsigned)c8_node, c8_def, c8_blk);
             cliff8_remats++;
          } else if (l->spill_class == REG_CLASS_WORK && uniforms > 8) {
-            mir_demote_uniforms(ctx, MAX2(uniforms - 2, 8));
+            mir_demote_uniforms(ctx, MAX2(uniforms - 1, 8));
          } else if (spill_node == -1) {
             fprintf(stderr, "ERROR: Failed to choose spill node\n");
             lcra_free(l);
@@ -3237,9 +3302,9 @@ mir_ra(compiler_context *ctx)
             /* Mali-T760 silicon cliff: 7r is 24-31% faster than 8r! */
             target_wr = 7;
             max_remats = 3;
-         } else if (cur_wr >= 9 && cur_wr <= 12) {
+         } else if (cur_wr >= 9 && cur_wr <= 13) {
             target_wr = 8;
-            max_remats = (shader_qw >= 1000) ? 10 : 6;
+            max_remats = (shader_qw >= 600) ? 12 : 8;
          }
       }
 
@@ -3334,6 +3399,100 @@ mir_ra(compiler_context *ctx)
                   break;
                }
                cur_wr = r22_solution_work_regs(ctx, l);
+            }
+         }
+      }
+   }
+
+   /* Bounded cold non-loop TLS spill to cross the 8-register (2 threads/pipe =
+    * 128 threads/core) occupancy cliff on heavy fragment ubershaders whose
+    * 9..12 work-register peak lives purely inside cold non-loop branches. */
+   if (l && !l->legacy && ctx->stage == MESA_SHADER_FRAGMENT &&
+       !ctx->inputs->is_blend && spill_count == 0) {
+      unsigned shader_qw = 0;
+      mir_foreach_block(ctx, _blk)
+         shader_qw += ((midgard_block *)_blk)->quadword_count;
+      unsigned cur_wr = r22_solution_work_regs(ctx, l);
+
+      if (shader_qw >= 150 && cur_wr >= 9 && cur_wr <= 12 &&
+          max_work_registers(ctx) >= 8) {
+         const unsigned max_occ_spills = (shader_qw >= 500) ? 14u : ((shader_qw >= 280) ? 10u : 5u);
+         const unsigned max_occ_touches = (shader_qw >= 500) ? 60u : ((shader_qw >= 280) ? 42u : 20u);
+         bool occ_reachable = false;
+
+         struct lcra_state *dry = build_ra_state(ctx, 8, false);
+         if (dry) {
+            unsigned *dry_pre =
+               mem_dup(dry->solutions, dry->node_count * sizeof(unsigned));
+            uint16_t *touches = calloc(ctx->temp_count + 1, sizeof(uint16_t));
+            dry->class_size[REG_CLASS_WORK] = 16 * 8;
+            r22_filter_occ8_spills(ctx, dry, touches);
+
+            unsigned touch_sum = 0;
+            for (unsigned step = 0; step < max_occ_spills; ++step) {
+               r22_reset_solutions(dry, dry_pre);
+               if (r22_solve(dry, 8, 0, true)) {
+                  occ_reachable = true;
+                  break;
+               }
+               if (dry->spill_class != REG_CLASS_WORK)
+                  break;
+               signed sn = mir_choose_spill_node(ctx, dry);
+               if (sn < 0 || (unsigned)sn >= ctx->temp_count)
+                  break;
+               if (touch_sum + touches[sn] > max_occ_touches)
+                  break;
+               touch_sum += touches[sn];
+               dry->alignment[sn] = 0;
+               lcra_set_node_spill_cost(dry, (unsigned)sn, -1);
+
+               for (unsigned mode = 0; mode < 5; ++mode) {
+                  r22_reset_solutions(dry, dry_pre);
+                  if (r22_solve(dry, 8, mode, true)) {
+                     occ_reachable = true;
+                     break;
+                  }
+               }
+               if (occ_reachable)
+                  break;
+            }
+            free(touches);
+            free(dry_pre);
+            lcra_free(dry);
+         }
+
+         if (occ_reachable) {
+            bool occ_spilled = true;
+            for (unsigned step = 0; step <= max_occ_spills + 2; ++step) {
+               lcra_free(l);
+               occ_spilled = false;
+               l = allocate_registers_ex(ctx, &occ_spilled, 8);
+               if (!l || !occ_spilled)
+                  break;
+               if (l->spill_class != REG_CLASS_WORK || step == max_occ_spills + 2)
+                  break;
+               uint16_t *touches = calloc(ctx->temp_count + 1, sizeof(uint16_t));
+               r22_filter_occ8_spills(ctx, l, touches);
+               free(touches);
+               signed sn = mir_choose_spill_node(ctx, l);
+               if (sn < 0)
+                  break;
+               mir_spill_register(ctx, (unsigned)sn, REG_CLASS_WORK, &spill_count);
+               mir_squeeze_index(ctx);
+               mir_invalidate_liveness(ctx);
+            }
+            if (occ_spilled) {
+               int fb = 64;
+               while (occ_spilled && fb-- > 0) {
+                  if (l) lcra_free(l);
+                  l = allocate_registers(ctx, &occ_spilled);
+                  if (!occ_spilled || !l) break;
+                  signed sn = mir_choose_spill_node(ctx, l);
+                  if (sn < 0) break;
+                  mir_spill_register(ctx, (unsigned)sn, l->spill_class, &spill_count);
+                  mir_squeeze_index(ctx);
+                  mir_invalidate_liveness(ctx);
+               }
             }
          }
       }
