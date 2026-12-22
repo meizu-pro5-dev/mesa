@@ -24,6 +24,8 @@
 #include "panvk_priv_bo.h"
 #include "panvk_queue.h"
 
+#include "util/libsync.h"
+
 #include "vk_drm_syncobj.h"
 #include "vk_framebuffer.h"
 
@@ -177,6 +179,65 @@ panvk_queue_transfer_sync(struct panvk_gpu_queue *queue, uint32_t syncobj)
    assert(!ret);
 
    close(handle.fd);
+}
+
+static VkResult
+panvk_queue_merge_syncs(struct panvk_gpu_queue *queue,
+                        const uint32_t *syncobjs, unsigned count)
+{
+   struct panvk_device *dev = to_panvk_device(queue->vk.base.device);
+   int merged = -1;
+
+   for (unsigned i = 0; i < count; i++) {
+      struct drm_syncobj_handle exp = {
+         .handle = syncobjs[i],
+         .flags = DRM_SYNCOBJ_HANDLE_TO_FD_FLAGS_EXPORT_SYNC_FILE,
+         .fd = -1,
+      };
+      int ret =
+         pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD, &exp);
+      if (ret) {
+         if (errno == EINVAL)
+            continue;
+         if (merged >= 0)
+            close(merged);
+         return panvk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD failed: %m");
+      }
+      if (exp.fd < 0)
+         continue;
+
+      if (merged < 0) {
+         merged = exp.fd;
+      } else {
+         int next = sync_merge("panvk_queue", merged, exp.fd);
+         close(exp.fd);
+         if (next < 0) {
+            close(merged);
+            return panvk_errorf(dev, VK_ERROR_UNKNOWN,
+                                "SYNC_IOC_MERGE failed: %m");
+         }
+         close(merged);
+         merged = next;
+      }
+   }
+
+   if (merged >= 0) {
+      struct drm_syncobj_handle imp = {
+         .handle = queue->sync,
+         .flags = DRM_SYNCOBJ_FD_TO_HANDLE_FLAGS_IMPORT_SYNC_FILE,
+         .fd = merged,
+      };
+      int ret =
+         pan_kmod_ioctl(dev->drm_fd, DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE, &imp);
+      close(merged);
+      if (ret) {
+         return panvk_errorf(dev, VK_ERROR_UNKNOWN,
+                             "DRM_IOCTL_SYNCOBJ_FD_TO_HANDLE failed: %m");
+      }
+   }
+
+   return VK_SUCCESS;
 }
 
 static void
@@ -470,6 +531,18 @@ panvk_gpu_queue_submit_inner(struct vk_queue *vk_queue,
 
          panvk_signal_event_syncobjs(queue, batch);
       }
+   }
+
+   /* If no hardware job was submitted (e.g. command_buffer_count == 0 or
+    * empty/barrier-only command buffers such as Android HWUI's dequeue_fence
+    * wait flush), fold all wait semaphores into queue->sync so neither the
+    * subsequent draws on this queue nor this submit's signal semaphores/fence
+    * bypass the pending waits.
+    */
+   if (first_hw_batch && submit->wait_count > 0) {
+      VkResult res = panvk_queue_merge_syncs(queue, semaphores, nr_semaphores);
+      if (res != VK_SUCCESS)
+         return res;
    }
 
    /* Transfer the out fence to signal semaphores */
