@@ -892,9 +892,20 @@ lower_load_push_consts(nir_shader *nir, struct panvk_shader_variant *shader)
       NIR_PASS(progress, nir, nir_opt_dead_cf);
       NIR_PASS(progress, nir, nir_opt_cse);
 
+      /* Midgard (PAN_ARCH <= 5) fragment shaders have only 8 work registers
+       * at 2 threads/core (128 threads/core).  Flattening large if/else
+       * branches with limit=64 / expensive_alu_ok=true before
+       * midgard_compile_shader_nir() bypasses Midgard's own fragment
+       * limit=6 guard in optimise_nir(), ballooning live register pressure
+       * from 6-8 to 9-11 regs (1 thread/core) and executing dead branches
+       * unconditionally.  Keep fragment peephole_select aligned with
+       * midgard_compile.c while leaving VS/CS and Bifrost/Valhall unchanged.
+       */
       nir_opt_peephole_select_options peephole_select_options = {
-         .limit = 64,
-         .expensive_alu_ok = true,
+         .limit =
+            (PAN_ARCH <= 5 && nir->info.stage == MESA_SHADER_FRAGMENT) ? 6 : 64,
+         .expensive_alu_ok =
+            !(PAN_ARCH <= 5 && nir->info.stage == MESA_SHADER_FRAGMENT),
       };
       NIR_PASS(progress, nir, nir_opt_peephole_select, &peephole_select_options);
       NIR_PASS(progress, nir, nir_opt_algebraic);
